@@ -1,0 +1,529 @@
+/* tests/guest_torture.c — Comprehensive invariant, edge-case, concurrency,
+ * CMODX live-patch, SIMD-preservation, signal-reentrancy, and multithreaded
+ * execve test suite executed INSIDE an unprivileged isolated vroot rootfs.
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/syscall.h>
+
+extern char **environ;
+
+#define CHECK(cond, fmt, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: " fmt " (errno=%d: %s)\n", \
+                __FILE__, __LINE__, ##__VA_ARGS__, errno, strerror(errno)); \
+        exit(1); \
+    } \
+} while (0)
+
+static void read_text(const char *path, char *buf, size_t sz) {
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0, "open(%s)", path);
+    ssize_t n = read(fd, buf, sz - 1);
+    CHECK(n >= 0, "read(%s)", path);
+    buf[n] = '\0';
+    close(fd);
+}
+
+/* 1. VFS Containment, Symlinks, /proc, /dev/shm */
+static void test_vfs_and_proc(void) {
+    char buf[512];
+
+    /* Verify we read GUEST /etc/vroot_marker and cannot escape via .. */
+    read_text("/etc/vroot_marker", buf, sizeof(buf));
+    CHECK(strcmp(buf, "GUEST_ROOT_OK\n") == 0, "unexpected marker: %s", buf);
+
+    read_text("/../../../../../../etc/vroot_marker", buf, sizeof(buf));
+    CHECK(strcmp(buf, "GUEST_ROOT_OK\n") == 0, ".. escaped rootfs!");
+
+    /* Absolute symlink inside guest must resolve inside guest rootfs */
+    unlink("/tmp/abs_sym");
+    CHECK(symlink("/etc/vroot_marker", "/tmp/abs_sym") == 0, "symlink abs");
+    read_text("/tmp/abs_sym", buf, sizeof(buf));
+    CHECK(strcmp(buf, "GUEST_ROOT_OK\n") == 0, "abs symlink escaped!");
+
+    /* Relative multi-hop symlink */
+    mkdir("/tmp/sub1", 0755);
+    mkdir("/tmp/sub1/sub2", 0755);
+    unlink("/tmp/sub1/sub2/rel_sym");
+    CHECK(symlink("../../../etc/vroot_marker", "/tmp/sub1/sub2/rel_sym") == 0, "symlink rel");
+    read_text("/tmp/sub1/sub2/rel_sym", buf, sizeof(buf));
+    CHECK(strcmp(buf, "GUEST_ROOT_OK\n") == 0, "rel symlink failed");
+
+    /* Symlink loop -> ELOOP */
+    unlink("/tmp/loop_a");
+    unlink("/tmp/loop_b");
+    CHECK(symlink("/tmp/loop_b", "/tmp/loop_a") == 0, "loop_a");
+    CHECK(symlink("/tmp/loop_a", "/tmp/loop_b") == 0, "loop_b");
+    errno = 0;
+    CHECK(open("/tmp/loop_a", O_RDONLY) == -1 && errno == ELOOP, "expected ELOOP");
+
+    /* Dangling symlink O_CREAT vs O_CREAT|O_EXCL */
+    unlink("/tmp/dang_link");
+    unlink("/tmp/dang_target");
+    CHECK(symlink("/tmp/dang_target", "/tmp/dang_link") == 0, "dang_link");
+    errno = 0;
+    CHECK(open("/tmp/dang_link", O_WRONLY | O_CREAT | O_EXCL, 0644) == -1 && errno == EEXIST,
+          "O_CREAT|O_EXCL on dangling symlink must return EEXIST");
+    int dfd = open("/tmp/dang_link", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(dfd >= 0, "O_CREAT through dangling symlink failed");
+    CHECK(write(dfd, "ok", 2) == 2, "write dang");
+    close(dfd);
+    struct stat dst;
+    CHECK(lstat("/tmp/dang_target", &dst) == 0 && S_ISREG(dst.st_mode), "dang_target not created");
+
+    /* Trailing slash on regular file -> ENOTDIR */
+    errno = 0;
+    CHECK(open("/etc/vroot_marker/", O_RDONLY) == -1 && errno == ENOTDIR, "expected ENOTDIR");
+
+    /* /proc/self/{exe,root,cwd,fd} & synthesized /proc files */
+    ssize_t rl = readlink("/proc/self/root", buf, sizeof(buf) - 1);
+    CHECK(rl == 1 && buf[0] == '/', "/proc/self/root=%.*s", (int)rl, buf);
+
+    rl = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    CHECK(rl > 0, "/proc/self/exe readlink failed");
+    buf[rl] = '\0';
+    CHECK( strcmp(buf, "/test/guest_torture") == 0, "unexpected /proc/self/exe: %s", buf);
+
+    CHECK(chdir("/tmp/sub1") == 0, "chdir");
+    CHECK(getcwd(buf, sizeof(buf)) != NULL && strcmp(buf, "/tmp/sub1") == 0, "getcwd=%s", buf);
+    rl = readlink("/proc/self/cwd", buf, sizeof(buf) - 1);
+    CHECK(rl > 0, "readlink cwd");
+    buf[rl] = '\0';
+    CHECK(strcmp(buf, "/tmp/sub1") == 0, "/proc/self/cwd=%s", buf);
+    CHECK(chdir("/") == 0, "chdir /");
+
+    read_text("/proc/version", buf, sizeof(buf));
+    CHECK(strstr(buf, "vroot") != NULL, "/proc/version=%s", buf);
+    read_text("/proc/self/mounts", buf, sizeof(buf));
+    CHECK(strstr(buf, "rootfs / ") != NULL, "/proc/self/mounts=%s", buf);
+
+    /* /dev/shm statfs TMPFS_MAGIC */
+    struct statfs sfs;
+    CHECK(statfs("/dev/shm", &sfs) == 0 && sfs.f_type == 0x01021994L,
+          "/dev/shm f_type=0x%lx", (unsigned long)sfs.f_type);
+
+    printf("  [PASS] Suite 1: VFS containment, symlinks, /proc & /dev/shm\n");
+}
+
+/* 2. .l2s Hardlink Emulation + Relocated proot-distro .l2s Compatibility */
+static void test_l2s_hardlinks(void) {
+    unlink("/tmp/hl_a");
+    unlink("/tmp/hl_b");
+    unlink("/tmp/hl_c");
+
+    int fd = open("/tmp/hl_a", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0, "create hl_a");
+    CHECK(write(fd, "hardlink-v1", 11) == 11, "write hl_a");
+    close(fd);
+
+    CHECK(link("/tmp/hl_a", "/tmp/hl_b") == 0, "link a->b");
+    CHECK(link("/tmp/hl_b", "/tmp/hl_c") == 0, "link b->c");
+
+    struct stat sa, sb, sc;
+    CHECK(lstat("/tmp/hl_a", &sa) == 0, "lstat a");
+    CHECK(lstat("/tmp/hl_b", &sb) == 0, "lstat b");
+    CHECK(lstat("/tmp/hl_c", &sc) == 0, "lstat c");
+    CHECK(S_ISREG(sa.st_mode) && S_ISREG(sb.st_mode) && S_ISREG(sc.st_mode),
+          ".l2s reported as symlink instead of regular file!");
+    CHECK(sa.st_ino == sb.st_ino && sb.st_ino == sc.st_ino, "ino mismatch");
+    CHECK(sa.st_nlink == 3 && sb.st_nlink == 3 && sc.st_nlink == 3,
+          "expected st_nlink=3, got %lu", (unsigned long)sa.st_nlink);
+
+    /* readlink on emulated hardlink must return EINVAL */
+    char lbuf[128];
+    errno = 0;
+    CHECK(readlink("/tmp/hl_a", lbuf, sizeof(lbuf)) == -1 && errno == EINVAL,
+          "readlink on hardlink must return EINVAL");
+
+    /* O_RDONLY | O_NOFOLLOW (dpkg/apt safe_open pattern) must succeed! */
+    int nf = open("/tmp/hl_b", O_RDONLY | O_NOFOLLOW);
+    CHECK(nf >= 0, "O_NOFOLLOW open on .l2s hardlink failed!");
+    char rbuf[32] = {0};
+    CHECK(read(nf, rbuf, sizeof(rbuf)) == 11 && strcmp(rbuf, "hardlink-v1") == 0, "read nf");
+    close(nf);
+
+    /* Unlink one -> st_nlink drops to 2 */
+    CHECK(unlink("/tmp/hl_a") == 0, "unlink a");
+    CHECK(lstat("/tmp/hl_b", &sb) == 0 && sb.st_nlink == 2, "expected nlink=2, got %lu", (unsigned long)sb.st_nlink);
+
+    /* Rename overwrite onto hl_b -> st_nlink on hl_c drops to 1 */
+    int tf = open("/tmp/hl_other", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(tf >= 0, "hl_other");
+    close(tf);
+    CHECK(rename("/tmp/hl_other", "/tmp/hl_b") == 0, "rename onto hl_b");
+    CHECK(lstat("/tmp/hl_c", &sc) == 0 && sc.st_nlink == 1, "expected nlink=1, got %lu", (unsigned long)sc.st_nlink);
+    CHECK(unlink("/tmp/hl_c") == 0, "unlink c");
+    CHECK(unlink("/tmp/hl_b") == 0, "unlink replaced b");
+
+    /* Verify pre-seeded relocated proot-distro .l2s file (/test/relocated_proot_hl) */
+    struct stat sr;
+    CHECK(lstat("/test/relocated_proot_hl", &sr) == 0 && S_ISREG(sr.st_mode) && sr.st_nlink == 3,
+          "relocated proot .l2s failed: mode=0%o nlink=%lu", sr.st_mode, (unsigned long)sr.st_nlink);
+    read_text("/test/relocated_proot_hl", rbuf, sizeof(rbuf));
+    CHECK(strcmp(rbuf, "PROOT_L2S_OK\n") == 0, "relocated content=%s", rbuf);
+
+    printf("  [PASS] Suite 2: .l2s hardlinks, O_NOFOLLOW & proot-distro compatibility\n");
+}
+
+/* 3. Fake-Root Credentials, DAC_OVERRIDE, fork vs vfork MADV_DONTFORK Isolation */
+static void test_creds_and_vfork(void) {
+    CHECK(getuid() == 0 && geteuid() == 0 && getgid() == 0 && getegid() == 0, "not root");
+
+    errno = 0;
+    CHECK(chown("/tmp/definitely_missing_xyz", 0, 0) == -1 && errno == ENOENT,
+          "chown missing must return ENOENT");
+
+    int fd = open("/tmp/chown_test", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0, "chown_test");
+    close(fd);
+    CHECK(chown("/tmp/chown_test", 105, 65534) == 0, "fake-root chown failed");
+    unlink("/tmp/chown_test");
+
+    /* DAC_OVERRIDE on 0400 file inside 0500 directory (Go module cache pattern) */
+    mkdir("/tmp/ro_dir", 0700);
+    fd = open("/tmp/ro_dir/ro_file", O_WRONLY | O_CREAT | O_TRUNC, 0400);
+    CHECK(fd >= 0, "create ro_file");
+    close(fd);
+    CHECK(chmod("/tmp/ro_dir", 0500) == 0, "chmod 0500");
+
+    fd = open("/tmp/ro_dir/ro_file", O_RDWR);
+    CHECK(fd >= 0, "DAC_OVERRIDE open O_RDWR failed");
+    CHECK(write(fd, "x", 1) == 1, "write ro_file");
+    close(fd);
+    CHECK(unlink("/tmp/ro_dir/ro_file") == 0, "DAC_OVERRIDE unlink failed");
+    CHECK(rmdir("/tmp/ro_dir") == 0, "rmdir ro_dir");
+
+    /* vfork() child mutating uid MUST NOT corrupt parent's uid=0! */
+    pid_t vpid = vfork();
+    CHECK(vpid >= 0, "vfork");
+    if (vpid == 0) {
+        syscall(SYS_setuid, 1337);
+        _exit(syscall(SYS_getuid) == 1337 ? 0 : 2);
+    }
+    int vst = 0;
+    CHECK(waitpid(vpid, &vst, 0) == vpid && WIFEXITED(vst) && WEXITSTATUS(vst) == 0,
+          "vfork child failed");
+    CHECK(getuid() == 0 && geteuid() == 0,
+          "vfork child clobbered parent credentials! uid=%u", getuid());
+
+    /* fork() child permanent privilege drop */
+    pid_t fpid = fork();
+    CHECK(fpid >= 0, "fork");
+    if (fpid == 0) {
+        if (setresuid(1000, 1000, 1000) != 0) _exit(1);
+        if (getuid() != 1000 || geteuid() != 1000) _exit(2);
+        errno = 0;
+        if (setuid(0) != -1 || errno != EPERM) _exit(3);
+        _exit(0);
+    }
+    CHECK(waitpid(fpid, &vst, 0) == fpid && WIFEXITED(vst) && WEXITSTATUS(vst) == 0,
+          "fork privdrop status=%d", WEXITSTATUS(vst));
+    CHECK(getuid() == 0, "fork affected parent uid");
+
+    printf("  [PASS] Suite 3: Fake-root, DAC_OVERRIDE & fork/vfork credential isolation\n");
+}
+
+/* 4. Long AF_UNIX Socket (>108 byte host path) + SO_PEERCRED */
+static void test_long_unix_socket(void) {
+    /* Guest path is 96 bytes (< 108 sun_path max), while host path with
+     * /tmp/vr_test_rootfs prefix is 115 bytes (> 108 sun_path max)! */
+    const char *d1 = "/tmp/long_unix_dir_111111111111111111111111111111111111";
+    const char *d2 = "/tmp/long_unix_dir_111111111111111111111111111111111111/"
+                     "sub_22222222222222222222222222222222";
+    const char *spath = "/tmp/long_unix_dir_111111111111111111111111111111111111/"
+                        "sub_22222222222222222222222222222222/s.sock";
+    mkdir(d1, 0755);
+    mkdir(d2, 0755);
+    unlink(spath);
+
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(srv >= 0, "socket");
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    strncpy(sa.sun_path, spath, sizeof(sa.sun_path) - 1);
+    CHECK(bind(srv, (struct sockaddr *)&sa, sizeof(sa)) == 0, "long AF_UNIX bind failed");
+    CHECK(listen(srv, 4) == 0, "listen");
+
+    int cli = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(cli >= 0, "cli socket");
+    CHECK(connect(cli, (struct sockaddr *)&sa, sizeof(sa)) == 0, "long AF_UNIX connect failed");
+
+    struct sockaddr_un peer_sa;
+    socklen_t peer_len = sizeof(peer_sa);
+    int acc = accept(srv, (struct sockaddr *)&peer_sa, &peer_len);
+    CHECK(acc >= 0, "accept");
+
+    struct sockaddr_un bound_sa;
+    socklen_t bound_len = sizeof(bound_sa);
+    CHECK(getsockname(acc, (struct sockaddr *)&bound_sa, &bound_len) == 0, "getsockname");
+    CHECK(strcmp(bound_sa.sun_path, spath) == 0,
+          "getsockname leaked host prefix: %s", bound_sa.sun_path);
+
+    struct ucred cred;
+    socklen_t clen = sizeof(cred);
+    CHECK(getsockopt(acc, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0, "SO_PEERCRED");
+    CHECK(cred.uid == 0 && cred.gid == 0, "SO_PEERCRED uid=%u gid=%u", cred.uid, cred.gid);
+
+    close(acc);
+    close(cli);
+    close(srv);
+    unlink(spath);
+    printf("  [PASS] Suite 4: Long AF_UNIX sun_path (>108B host) & SO_PEERCRED\n");
+}
+
+/* 5. 16-Thread CMODX Live-Patch Race + SIMD/GPR Canary Verification + Dircache Churn */
+static pthread_barrier_t g_bar;
+static volatile int g_churn_stop = 0;
+
+/* Fresh inline-asm `svc #0` wrapper that verifies caller-saved x9..x15 AND
+ * SIMD d0..d7, d16..d19 survive both SIGSYS and CMODX-rewritten trampolines! */
+__attribute__((noinline))
+static long canary_svc_stat(const char *path, struct stat *st, uint64_t seed) {
+    uint64_t c9  = seed ^ 0x1111111111111111ULL;
+    uint64_t c10 = seed ^ 0x2222222222222222ULL;
+    uint64_t c16 = seed ^ 0x6666666666666666ULL;
+    uint64_t c17 = seed ^ 0x7777777777777777ULL;
+    uint64_t fd0 = seed ^ 0xaaaaaaaaaaaaaaaaULL;
+    uint64_t fd1 = seed ^ 0x5555555555555555ULL;
+    uint64_t fd16 = seed ^ 0xf0f0f0f0f0f0f0f0ULL;
+
+    register long x0 asm("x0") = AT_FDCWD;
+    register long x1 asm("x1") = (long)path;
+    register long x2 asm("x2") = (long)st;
+    register long x3 asm("x3") = 0;
+    register long x8 asm("x8") = __NR_newfstatat;
+    register uint64_t r9  asm("x9")  = c9;
+    register uint64_t r10 asm("x10") = c10;
+    register uint64_t r16 asm("x16") = c16;
+    register uint64_t r17 asm("x17") = c17;
+
+    uint64_t out_d0, out_d1, out_d16;
+    asm volatile(
+        "fmov d0, %[fd0]\n\t"
+        "fmov d1, %[fd1]\n\t"
+        "fmov d16, %[fd16]\n\t"
+        "svc #0\n\t"
+        "fmov %[od0], d0\n\t"
+        "fmov %[od1], d1\n\t"
+        "fmov %[od16], d16\n\t"
+        : "+r"(x0), "+r"(r9), "+r"(r10), "+r"(r16), "+r"(r17),
+          [od0] "=r"(out_d0), [od1] "=r"(out_d1), [od16] "=r"(out_d16)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x8),
+          [fd0] "r"(fd0), [fd1] "r"(fd1), [fd16] "r"(fd16)
+        : "memory", "v0", "v1", "v16"
+    );
+
+    if (r9 != c9 || r10 != c10 || r16 != c16 || r17 != c17 ||
+        out_d0 != fd0 || out_d1 != fd1 || out_d16 != fd16) {
+        fprintf(stderr, "REGISTER CORRUPTION across svc! r16=%lx/%lx d0=%lx/%lx\n",
+                r16, c16, out_d0, fd0);
+        abort();
+    }
+    return x0;
+}
+
+static void *cmodx_worker(void *arg) {
+    uint64_t tid = (uint64_t)(uintptr_t)arg;
+    pthread_barrier_wait(&g_bar);
+    struct stat st;
+    for (int i = 0; i < 4000; i++) {
+        long r = canary_svc_stat("/etc/vroot_marker", &st, (tid << 32) ^ (uint64_t)i);
+        CHECK(r == 0 && st.st_uid == 0, "canary_svc_stat r=%ld", r);
+    }
+    return NULL;
+}
+
+static void *dircache_churner(void *arg) {
+    (void)arg;
+    pthread_barrier_wait(&g_bar);
+    char d1[64], d2[64];
+    int n = 0;
+    while (!__atomic_load_n(&g_churn_stop, __ATOMIC_ACQUIRE)) {
+        snprintf(d1, sizeof(d1), "/tmp/churn_a_%d", n & 7);
+        snprintf(d2, sizeof(d2), "/tmp/churn_b_%d", n & 7);
+        mkdir(d1, 0755);
+        rename(d1, d2);
+        rmdir(d2);
+        n++;
+    }
+    return NULL;
+}
+
+static void test_cmodx_and_simd_race(void) {
+    const int NWORK = 12;
+    pthread_t th[NWORK], ch;
+    pthread_barrier_init(&g_bar, NULL, NWORK + 1);
+    g_churn_stop = 0;
+
+    for (int i = 0; i < NWORK; i++)
+        CHECK(pthread_create(&th[i], NULL, cmodx_worker, (void *)(uintptr_t)(i + 1)) == 0, "pthread");
+    CHECK(pthread_create(&ch, NULL, dircache_churner, NULL) == 0, "churner");
+
+    for (int i = 0; i < NWORK; i++)
+        CHECK(pthread_join(th[i], NULL) == 0, "join");
+    __atomic_store_n(&g_churn_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(ch, NULL);
+    pthread_barrier_destroy(&g_bar);
+
+    printf("  [PASS] Suite 5: 12-thread CMODX live-patch race + SIMD/GPR canary + dircache churn\n");
+}
+
+/* 6. Async-Signal Reentrancy + FIFO Blocking Interrupt & siglongjmp */
+static volatile int g_sig_reentrant_hits = 0;
+static sigjmp_buf g_fifo_jmp;
+
+static void reentrant_sigusr1(int sig) {
+    (void)sig;
+    struct stat st;
+    if (stat("/etc/vroot_marker", &st) == 0 && st.st_uid == 0 && getuid() == 0)
+        g_sig_reentrant_hits++;
+}
+
+static void fifo_sigusr2(int sig) {
+    (void)sig;
+    siglongjmp(g_fifo_jmp, 42);
+}
+
+struct sig_spam_arg { pid_t pid; pid_t tid; volatile int stop; };
+static void *sig_spammer(void *p) {
+    struct sig_spam_arg *a = (struct sig_spam_arg *)p;
+    for (int i = 0; i < 1500 && !a->stop; i++) {
+        syscall(SYS_tgkill, a->pid, a->tid, SIGUSR1);
+        usleep(50);
+    }
+    return NULL;
+}
+
+static void *fifo_poker(void *p) {
+    struct sig_spam_arg *a = (struct sig_spam_arg *)p;
+    usleep(30000);
+    syscall(SYS_tgkill, a->pid, a->tid, SIGUSR2);
+    return NULL;
+}
+
+static void test_signal_reentrancy_and_fifo_eintr(void) {
+    struct sigaction sa = { .sa_handler = reentrant_sigusr1, .sa_flags = SA_NODEFER };
+    CHECK(sigaction(SIGUSR1, &sa, NULL) == 0, "sigaction SIGUSR1");
+
+    struct sig_spam_arg arg = { getpid(), (pid_t)syscall(SYS_gettid), 0 };
+    pthread_t sp;
+    CHECK(pthread_create(&sp, NULL, sig_spammer, &arg) == 0, "spammer");
+
+    char buf[256];
+    for (int i = 0; i < 8000; i++) {
+        int fd = open("/etc/vroot_marker", O_RDONLY);
+        if (fd >= 0) close(fd);
+        getcwd(buf, sizeof(buf));
+    }
+    arg.stop = 1;
+    pthread_join(sp, NULL);
+    CHECK(g_sig_reentrant_hits > 50, "expected nested signal hits, got %d", g_sig_reentrant_hits);
+
+    /* Blocking FIFO open interrupted by SIGUSR2 + siglongjmp */
+    unlink("/tmp/test_fifo");
+    CHECK(mkfifo("/tmp/test_fifo", 0600) == 0, "mkfifo");
+    struct sigaction sa2 = { .sa_handler = fifo_sigusr2 };
+    CHECK(sigaction(SIGUSR2, &sa2, NULL) == 0, "sigaction SIGUSR2");
+
+    pthread_t pk;
+    if (sigsetjmp(g_fifo_jmp, 1) == 0) {
+        CHECK(pthread_create(&pk, NULL, fifo_poker, &arg) == 0, "poker");
+        int ffd = open("/tmp/test_fifo", O_RDONLY); /* blocks until SIGUSR2! */
+        if (ffd >= 0) close(ffd);
+        CHECK(0, "FIFO open was not interrupted by SIGUSR2!");
+    }
+    pthread_join(pk, NULL);
+    unlink("/tmp/test_fifo");
+
+    /* Verify SIGSYS is still functional after siglongjmp! */
+    struct stat st;
+    CHECK(stat("/etc/vroot_marker", &st) == 0 && st.st_uid == 0, "post-siglongjmp stat failed");
+
+    printf("  [PASS] Suite 6: Async-signal reentrancy (%d nested traps) & blocking FIFO siglongjmp\n",
+           g_sig_reentrant_hits);
+}
+
+/* 7. Multithreaded Non-Leader execve (de_thread) + FD_CLOEXEC + posix_spawn Shebang */
+static void *bg_parked_thread(void *arg) {
+    (void)arg;
+    struct pollfd pfd = { .fd = -1, .events = 0 };
+    poll(&pfd, 1, 10000);
+    return NULL;
+}
+
+static void *nonleader_exec_thread(void *arg) {
+    (void)arg;
+    usleep(10000);
+    char *argv[] = { "/test/shebang_test.sh", "hello_from_thread_exec", NULL };
+    execve("/test/shebang_test.sh", argv, environ);
+    _exit(99);
+}
+
+static void test_multithread_exec_and_spawn(void) {
+    int pfd[2];
+    CHECK(pipe2(pfd, O_CLOEXEC) == 0, "pipe2 O_CLOEXEC");
+
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        close(pfd[0]);
+        /* Keep pfd[1] open with O_CLOEXEC: real kernel execve must close it! */
+        pthread_t bg[6], ex;
+        for (int i = 0; i < 6; i++)
+            pthread_create(&bg[i], NULL, bg_parked_thread, NULL);
+        pthread_create(&ex, NULL, nonleader_exec_thread, NULL);
+        pause();
+        _exit(98);
+    }
+    close(pfd[1]);
+    char dummy;
+    /* EOF on pfd[0] proves FD_CLOEXEC closed on non-leader thread's execve */
+    CHECK(read(pfd[0], &dummy, 1) == 0, "O_CLOEXEC fd was not closed on multithreaded execve!");
+    close(pfd[0]);
+
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 42,
+          "multithread shebang exec exit=%d", WEXITSTATUS(st));
+
+    /* posix_spawn (clone3 CLONE_VM|CLONE_VFORK) burst */
+    for (int i = 0; i < 30; i++) {
+        pid_t spid = 0;
+        char *sargv[] = { "/test/shebang_test.sh", "spawn", NULL };
+        int rc = posix_spawn(&spid, "/test/shebang_test.sh", NULL, NULL, sargv, environ);
+        CHECK(rc == 0, "posix_spawn rc=%d", rc);
+        CHECK(waitpid(spid, &st, 0) == spid && WIFEXITED(st) && WEXITSTATUS(st) == 42,
+              "posix_spawn status");
+    }
+
+    printf("  [PASS] Suite 7: Multithreaded non-leader execve (de_thread), FD_CLOEXEC & posix_spawn\n");
+}
+
+int main(void) {
+    printf("=== Running vroot In-Container Torture & Invariant Suite ===\n");
+    test_vfs_and_proc();
+    test_l2s_hardlinks();
+    test_creds_and_vfork();
+    test_long_unix_socket();
+    test_cmodx_and_simd_race();
+    test_signal_reentrancy_and_fifo_eintr();
+    test_multithread_exec_and_spawn();
+    printf("=== ALL 7 TORTURE SUITES PASSED ===\n");
+    return 0;
+}

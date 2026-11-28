@@ -1,0 +1,104 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# vroot-debian — Launch isolated Debian rootfs in Termux via vroot (ptrace-free).
+#
+# Usage:
+#   vroot-debian                      # Interactive /bin/bash login shell
+#   vroot-debian <cmd> [args...]      # Execute command inside isolated Debian
+#   vroot-debian --strict-id0 <cmd>   # Also spoof fstat(fd) uid/gid (for apt/dpkg)
+#   vroot-debian --shared-tmp         # Bind Termux $PREFIX/tmp to guest /tmp
+set -euo pipefail
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+VROOT_BIN="${VROOT_BIN:-$PREFIX/bin/vroot}"
+
+if [ -n "${VROOT_DEBIAN_ROOTFS:-}" ]; then
+    ROOTFS="$VROOT_DEBIAN_ROOTFS"
+elif [ -d "$PREFIX/var/lib/proot-distro/installed-rootfs/debian" ]; then
+    ROOTFS="$PREFIX/var/lib/proot-distro/installed-rootfs/debian"
+elif [ -d "$PREFIX/var/lib/proot-distro/containers/debian/rootfs" ]; then
+    ROOTFS="$PREFIX/var/lib/proot-distro/containers/debian/rootfs"
+else
+    echo "vroot-debian: Debian rootfs not found under $PREFIX/var/lib/proot-distro" >&2
+    exit 1
+fi
+
+ID_FLAG="-0"
+SHARE_TMP=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --strict-id0)
+            ID_FLAG="--strict-id0"
+            shift
+            ;;
+        --shared-tmp)
+            SHARE_TMP=1
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+# Auto-enable --strict-id0 when directly invoking apt / apt-get / dpkg
+if [ $# -gt 0 ]; then
+    case "${1##*/}" in
+        apt|apt-get|dpkg|dpkg-deb|aptitude)
+            ID_FLAG="--strict-id0"
+            ;;
+    esac
+fi
+
+BINDS=(
+    -b /sys:/sys:ro
+)
+
+if [ -d /storage/emulated/0 ]; then
+    BINDS+=(-b /storage/emulated/0:/sdcard)
+fi
+
+if [ "$SHARE_TMP" -eq 1 ] && [ -d "$PREFIX/tmp" ]; then
+    BINDS+=(-b "$PREFIX/tmp:/tmp")
+fi
+
+GUEST_LANG="${VROOT_LANG:-en_US.UTF-8}"
+GUEST_TZ="${VROOT_TZ:-America/Los_Angeles}"
+
+ENV_ARGS=(
+    --clean-env
+    -E "HOME=/root"
+    -E "USER=root"
+    -E "LOGNAME=root"
+    -E "SHELL=/bin/bash"
+    -E "TERM=${TERM:-xterm-256color}"
+    -E "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    -E "TMPDIR=/tmp"
+    -E "LANG=$GUEST_LANG"
+    -E "LC_ALL=$GUEST_LANG"
+    -E "LANGUAGE=en_US:en"
+    -E "TZ=$GUEST_TZ"
+    -E "GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND=file"
+)
+
+if [ -n "${COLORTERM:-}" ]; then
+    ENV_ARGS+=(-E "COLORTERM=$COLORTERM")
+fi
+
+if [ $# -eq 0 ]; then
+    set -- /bin/bash -l
+fi
+
+exec "$VROOT_BIN" \
+    --kill-on-exit \
+    "$ID_FLAG" \
+    -l \
+    -r "$ROOTFS" \
+    "${BINDS[@]}" \
+    -w /root \
+    "${ENV_ARGS[@]}" \
+    -- "$@"
