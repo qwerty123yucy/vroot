@@ -2,6 +2,8 @@
 # Drop-in vroot counterpart to `debian-us` (proot-distro --isolated Debian).
 set -euo pipefail
 
+unset LD_PRELOAD LD_LIBRARY_PATH
+
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 VROOT_BIN="${VROOT_BIN:-$PREFIX/bin/vroot}"
 
@@ -23,18 +25,19 @@ mkdir -p -m 0755 "$SYS_EMPTY"
 
 export PROOT_L2S_DIR="$ROOTFS/.l2s"
 
-ENV_VARS=(
-    "HOME=/root"
-    "USER=root"
-    "LOGNAME=root"
-    "SHELL=/bin/bash"
-    "TERM=${TERM:-xterm-256color}"
-    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    "LANG=C.UTF-8"
-    "TZ=America/Los_Angeles"
+ENV_ARGS=(
+    --clean-env
+    -E "HOME=/root"
+    -E "USER=root"
+    -E "LOGNAME=root"
+    -E "SHELL=/bin/bash"
+    -E "TERM=${TERM:-xterm-256color}"
+    -E "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    -E "LANG=C.UTF-8"
+    -E "TZ=America/Los_Angeles"
 )
 if [ -n "${COLORTERM:-}" ]; then
-    ENV_VARS+=("COLORTERM=$COLORTERM")
+    ENV_ARGS+=(-E "COLORTERM=$COLORTERM")
 fi
 
 exec "$VROOT_BIN" \
@@ -47,8 +50,8 @@ exec "$VROOT_BIN" \
     -b "$SYS_EMPTY:/sys/fs/selinux" \
     -b /dev/urandom:/dev/random \
     -b "$SHM_DIR:/dev/shm" \
+    "${ENV_ARGS[@]}" \
     -- \
-    /usr/bin/env -i "${ENV_VARS[@]}" \
     /bin/bash --noprofile --norc -c '
       set -e
       if ! locale -a | grep -qi "^en_US\.utf8$" ||

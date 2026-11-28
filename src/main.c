@@ -181,6 +181,34 @@ static const char *find_env_val(char **envp, const char *prefix) {
     return NULL;
 }
 
+static bool has_env_key(char **vec, int n, const char *prefix) {
+    size_t plen = vr_strlen(prefix);
+    for (int i = 0; i < n; i++) {
+        if (vr_strncmp(vec[i], prefix, plen) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Strip outer Termux/Android Bionic LD_PRELOAD & LD_LIBRARY_PATH (e.g.
+ * libtermux-exec-ld-preload.so) so guest glibc/musl ld.so never warns. */
+static bool is_host_android_ld_env(const char *kv) {
+    const char *val = NULL;
+    if (vr_strncmp(kv, "LD_PRELOAD=", 11) == 0)
+        val = kv + 11;
+    else if (vr_strncmp(kv, "LD_LIBRARY_PATH=", 16) == 0)
+        val = kv + 16;
+    if (!val)
+        return false;
+    for (const char *s = val; *s; s++) {
+        if (vr_strncmp(s, "/data/data/", 11) == 0 ||
+            vr_strncmp(s, "/apex/", 6) == 0 ||
+            vr_strncmp(s, "/system/", 8) == 0)
+            return true;
+    }
+    return false;
+}
+
 /* Pin active processes to performance/mid cores on big.LITTLE Android SoCs if >4 cores */
 static void tune_cpu_affinity(void) {
     uint64_t mask = 0;
@@ -538,24 +566,34 @@ int vr_main(uintptr_t *raw_sp) {
     char *default_argv[] = { "/bin/sh", NULL };
     char **guest_argv = (argi < argc) ? &argv[argi] : default_argv;
 
+    static char *filtered_env_vec[2048];
     char term_buf[128], colorterm_buf[64];
     char **guest_envp = envp;
     if (clean_env) {
         int k = 0;
+        for (int i = 0; i < n_custom_env; i++)
+            clean_env_vec[k++] = custom_env[i];
         const char *term = find_env_val(envp, "TERM=");
         const char *cterm = find_env_val(envp, "COLORTERM=");
-        if (term) {
+        if (term && !has_env_key(clean_env_vec, k, "TERM=")) {
             vr_snprintf(term_buf, sizeof(term_buf), "TERM=%s", term);
             clean_env_vec[k++] = term_buf;
         }
-        if (cterm) {
+        if (cterm && !has_env_key(clean_env_vec, k, "COLORTERM=")) {
             vr_snprintf(colorterm_buf, sizeof(colorterm_buf), "COLORTERM=%s", cterm);
             clean_env_vec[k++] = colorterm_buf;
         }
-        for (int i = 0; i < n_custom_env; i++)
-            clean_env_vec[k++] = custom_env[i];
         clean_env_vec[k] = NULL;
         guest_envp = clean_env_vec;
+    } else if (g_cfg.rootfs_len > 1) {
+        int k = 0;
+        for (int i = 0; envp[i] && k < 2047; i++) {
+            if (is_host_android_ld_env(envp[i]))
+                continue;
+            filtered_env_vec[k++] = envp[i];
+        }
+        filtered_env_vec[k] = NULL;
+        guest_envp = filtered_env_vec;
     }
 
     int rc = vr_prepare_and_exec(AT_FDCWD, guest_argv[0], guest_argv, guest_envp, 0);
