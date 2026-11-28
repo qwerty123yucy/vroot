@@ -19,7 +19,6 @@ extern char vr_svc_tramp_back1[];
 extern char vr_svc_tramp_back2[];
 extern char vr_svc_tramp_bmap[];
 extern char vr_svc_tramp_disp[];
-extern char vr_svc_tramp_ret[];
 extern char vr_svc_tramp_tpl_end[];
 
 #define SVC0_INSN        0xd4000001U
@@ -110,13 +109,17 @@ static uintptr_t alloc_tramp_near(uintptr_t svc_pc, size_t slot_sz) {
     if (g_npools >= MAX_POOLS)
         return 0;
 
-    /* 2. Allocate new 16 KiB RX pool near svc_pc using progressive address hints */
+    /* 2. Allocate new 16 KiB RX pool near svc_pc using progressive address hints
+     * (extends out to +-123 MiB so 250+ MiB binaries like agy find free VA space). */
     static const int64_t k_offsets[] = {
-        -(16L << 20),  (16L << 20),
-        -(32L << 20),  (32L << 20),
-        -(64L << 20),  (64L << 20),
-        -(96L << 20),  (96L << 20),
-        -(4L  << 20),  (4L  << 20),
+        -(16L  << 20),  (16L  << 20),
+        -(32L  << 20),  (32L  << 20),
+        -(64L  << 20),  (64L  << 20),
+        -(96L  << 20),  (96L  << 20),
+        -(112L << 20),  (112L << 20),
+        -(120L << 20),  (120L << 20),
+        -(123L << 20),  (123L << 20),
+        -(4L   << 20),  (4L   << 20),
     };
 
     for (size_t i = 0; i < sizeof(k_offsets) / sizeof(k_offsets[0]); i++) {
@@ -233,7 +236,6 @@ void vr_rewrite_maybe_patch(uintptr_t svc_pc) {
     size_t off_back2 = (size_t)(vr_svc_tramp_back2 - vr_svc_tramp_tpl);
     size_t off_bmap  = (size_t)(vr_svc_tramp_bmap  - vr_svc_tramp_tpl);
     size_t off_disp  = (size_t)(vr_svc_tramp_disp  - vr_svc_tramp_tpl);
-    size_t off_ret   = (size_t)(vr_svc_tramp_ret   - vr_svc_tramp_tpl);
 
     uint32_t b_back1 = encode_b(tramp_addr + off_back1, svc_pc + 4);
     uint32_t b_back2 = encode_b(tramp_addr + off_back2, svc_pc + 4);
@@ -249,8 +251,7 @@ void vr_rewrite_maybe_patch(uintptr_t svc_pc) {
     *(uint32_t *)(buf + off_back1) = b_back1;
     *(uint32_t *)(buf + off_back2) = b_back2;
     *(uint64_t *)(buf + off_bmap)  = (uint64_t)(uintptr_t)g_trapped_bitmap;
-    *(uint64_t *)(buf + off_disp)  = (uint64_t)(uintptr_t)&vr_tramp_dispatch;
-    *(uint64_t *)(buf + off_ret)   = (uint64_t)(svc_pc + 4);
+    *(uint64_t *)(buf + off_disp)  = (uint64_t)(uintptr_t)&vr_tramp_common;
 
     if (vr_write_self_mem(tramp_addr, buf, tpl_sz) < 0) {
         __atomic_store_n(&slot->state, SITE_SKIP, __ATOMIC_RELEASE);

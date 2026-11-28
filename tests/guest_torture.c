@@ -387,7 +387,13 @@ static void test_cmodx_and_simd_race(void) {
 
 /* 6. Async-Signal Reentrancy + FIFO Blocking Interrupt & siglongjmp */
 static volatile int g_sig_reentrant_hits = 0;
+static volatile int g_sigchld_fired = 0;
 static sigjmp_buf g_fifo_jmp;
+
+static void sigchld_tracker(int sig) {
+    (void)sig;
+    g_sigchld_fired = 1;
+}
 
 static void reentrant_sigusr1(int sig) {
     (void)sig;
@@ -452,11 +458,39 @@ static void test_signal_reentrancy_and_fifo_eintr(void) {
     pthread_join(pk, NULL);
     unlink("/tmp/test_fifo");
 
+    /* Verify rt_sigprocmask persists across SIGSYS rt_sigreturn (regression test for
+     * Go runtime_BeforeFork "signal 17 received during fork"!). */
+    g_sigchld_fired = 0;
+    struct sigaction sachld = { .sa_handler = sigchld_tracker };
+    CHECK(sigaction(SIGCHLD, &sachld, NULL) == 0, "sigaction SIGCHLD");
+
+    sigset_t chld_mask, old_mask, cur_mask;
+    sigemptyset(&chld_mask);
+    sigaddset(&chld_mask, SIGCHLD);
+    CHECK(sigprocmask(SIG_BLOCK, &chld_mask, &old_mask) == 0, "sigprocmask block SIGCHLD");
+    CHECK(sigprocmask(SIG_BLOCK, NULL, &cur_mask) == 0, "sigprocmask query");
+    CHECK(sigismember(&cur_mask, SIGCHLD) == 1, "SIGCHLD was NOT blocked after rt_sigprocmask!");
+
+    pid_t cpid = fork();
+    CHECK(cpid >= 0, "fork under blocked SIGCHLD");
+    if (cpid == 0)
+        _exit(0);
+    int cst = 0;
+    usleep(5000);
+    /* SIGCHLD MUST remain pending while blocked! */
+    CHECK(g_sigchld_fired == 0, "SIGCHLD fired while blocked during fork window!");
+    CHECK(sigprocmask(SIG_SETMASK, &old_mask, NULL) == 0, "sigprocmask restore");
+    usleep(1000);
+    CHECK(g_sigchld_fired == 1, "SIGCHLD did not fire after unmasking!");
+    waitpid(cpid, &cst, 0);
+    struct sigaction sadfl = { .sa_handler = SIG_DFL };
+    sigaction(SIGCHLD, &sadfl, NULL);
+
     /* Verify SIGSYS is still functional after siglongjmp! */
     struct stat st;
     CHECK(stat("/etc/vroot_marker", &st) == 0 && st.st_uid == 0, "post-siglongjmp stat failed");
 
-    printf("  [PASS] Suite 6: Async-signal reentrancy (%d nested traps) & blocking FIFO siglongjmp\n",
+    printf("  [PASS] Suite 6: Async-signal reentrancy (%d nested traps), rt_sigprocmask & FIFO siglongjmp\n",
            g_sig_reentrant_hits);
 }
 

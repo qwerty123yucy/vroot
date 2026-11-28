@@ -34,7 +34,7 @@ Custom Termux（`targetSdk=28`）的应用私有目录（`/data/data/com.termux/
 - **独立静态映像与寄存器隔离（[Makefile](Makefile)、[vroot.ld](scripts/vroot.ld)）**：采用 `-nostdlib -ffreestanding -mgeneral-regs-only -ffixed-x18 -ffixed-x28` 编译，固定链接在 `0x3000000000`（避开低地址 `ET_EXEC` 与 PIE 映射区），段对齐满足 4 KB / 16 KB / 64 KB 页大小：
   - 二进制内不含任何浮点/SIMD 指令，无需保存/恢复 `v0–v31`；
   - 全程不触碰 `x18`（Android 平台/ShadowCallStack 保留寄存器）与 `x28`（Go AArch64 `g` 寄存器），即使在系统调用分发中途收到 Go 异步抢占信号 `SIGURG` 也不会破坏 Go 运行时上下文；
-  - 编译期强制 `-Werror=frame-larger-than=2048`，路径工作缓冲区统一从 32 槽无锁原子暂存池 `vr_arena`（超额自动回退匿名 `mmap`）分配，CMODX 调用链总栈深低于 `600 B`，兼容 Go 2 KiB 初始 goroutine 栈与 glibc `posix_spawn` 32 KiB 栈。
+  - 编译期强制 `-Werror=frame-larger-than=2048`，路径工作缓冲区统一从 32 槽无锁原子暂存池 `vr_arena`（超额自动回退匿名 `mmap`）分配；CMODX 跳板在客户机栈上仅暂存 `48 B`（低于 Go `128 B` `_StackSmall` 下限），进入 C 分发函数前原子切换至独立的 16 KiB 专用栈槽，避免深层 `//go:nosplit` 调用链（如 `forkAndExecInChild1`）越界覆盖紧邻 goroutine 栈。
 - **`pthread` / `fork` / `vfork` 精确判别（[trap.c](src/trap.c)）**：利用一页 `MADV_DONTFORK` 哨兵页配合无副作用的 `msync(..., MS_ASYNC)`：
   - `getpid() == init_pid` 为同进程线程；
   - `getpid() != init_pid` 且 `msync == -ENOMEM` 为拥有独立地址空间的 `fork` 子进程（原地提升 `init_pid` 并重设哨兵页）；

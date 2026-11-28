@@ -1318,6 +1318,40 @@ void vr_tramp_dispatch(struct vr_tramp_frame *tf) {
     tf->regs[0] = (uint64_t)r;
 }
 
+/* Under SECCOMP_RET_TRAP -> SIGSYS, rt_sigreturn restores current->blocked from
+ * uc->uc_sigmask upon handler exit. Therefore rt_sigprocmask MUST mutate
+ * uc->uc_sigmask directly (otherwise rt_sigreturn reverts the mask and breaks
+ * Go's runtime_BeforeFork SIGCHLD masking!). */
+static long handle_sigsys_sigprocmask(struct vr_ucontext *uc, int how,
+                                      const vr_sigset_t *nset,
+                                      vr_sigset_t *oset, size_t sz) {
+    if (sz != sizeof(vr_sigset_t))
+        return -EINVAL;
+    if (nset && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
+        return -EINVAL;
+
+    vr_sigset_t prev = uc->uc_sigmask;
+    prev.sig[0] &= ~(1ULL << (SIGSYS - 1));
+
+    if (nset) {
+        uint64_t v = nset->sig[0];
+        if (how == SIG_BLOCK)
+            uc->uc_sigmask.sig[0] |= v;
+        else if (how == SIG_UNBLOCK)
+            uc->uc_sigmask.sig[0] &= ~v;
+        else if (how == SIG_SETMASK)
+            uc->uc_sigmask.sig[0] = v;
+
+        uc->uc_sigmask.sig[0] &= ~((1ULL << (SIGSYS - 1)) |
+                                   (1ULL << (SIGKILL - 1)) |
+                                   (1ULL << (SIGSTOP - 1)));
+    }
+
+    if (oset)
+        *oset = prev;
+    return 0;
+}
+
 /* Entry from kernel SECCOMP_RET_TRAP -> SIGSYS */
 static void sigsys_handler(int sig, vr_siginfo_t *info, void *ucontext_raw) {
     (void)sig;
@@ -1338,16 +1372,25 @@ static void sigsys_handler(int sig, vr_siginfo_t *info, void *ucontext_raw) {
     uc->uc_sigmask.sig[0] &= ~(1ULL << (SIGSYS - 1));
 
     int nr = info->vr_si_syscall;
-    long r = dispatch_syscall(nr,
-                              (long)uc->uc_mcontext.regs[0],
-                              (long)uc->uc_mcontext.regs[1],
-                              (long)uc->uc_mcontext.regs[2],
-                              (long)uc->uc_mcontext.regs[3],
-                              (long)uc->uc_mcontext.regs[4],
-                              (long)uc->uc_mcontext.regs[5]);
+    long r;
+    if (nr == __NR_rt_sigprocmask) {
+        r = handle_sigsys_sigprocmask(uc,
+                                      (int)uc->uc_mcontext.regs[0],
+                                      (const vr_sigset_t *)uc->uc_mcontext.regs[1],
+                                      (vr_sigset_t *)uc->uc_mcontext.regs[2],
+                                      (size_t)uc->uc_mcontext.regs[3]);
+    } else {
+        r = dispatch_syscall(nr,
+                             (long)uc->uc_mcontext.regs[0],
+                             (long)uc->uc_mcontext.regs[1],
+                             (long)uc->uc_mcontext.regs[2],
+                             (long)uc->uc_mcontext.regs[3],
+                             (long)uc->uc_mcontext.regs[4],
+                             (long)uc->uc_mcontext.regs[5]);
+    }
     uc->uc_mcontext.regs[0] = (uint64_t)r;
 
-    /* Lazily rewrite hot `svc #0` site into `b <trampoline>` on 2nd hit */
+    /* Lazily rewrite hot `svc #0` site into `b <trampoline>` once hot */
     if (pc >= 4)
         vr_rewrite_maybe_patch(pc - 4);
 }

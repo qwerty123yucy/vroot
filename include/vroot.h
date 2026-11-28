@@ -155,8 +155,9 @@ int  vr_prepare_and_exec(int dirfd, const char *guest_path,
                          char *const argv[], char *const envp[], int flags);
 void vr_complete_handoff_and_jump(uintptr_t raw_sp, int handoff_fd) __attribute__((noreturn));
 
-/* trap.c */
+/* trap.c / start.S */
 int  vr_install_sigsys_handler(void);
+void vr_tramp_common(void);
 void vr_tramp_dispatch(struct vr_tramp_frame *tf);
 struct vr_cred vr_get_current_cred(void);
 

@@ -141,8 +141,14 @@ void vr_init_trapped_bitmap(void) {
     memset(g_trapped_bitmap, 0, sizeof(g_trapped_bitmap));
     for (size_t i = 0; i < sizeof(k_enosys_nrs) / sizeof(k_enosys_nrs[0]); i++)
         bitmap_set(k_enosys_nrs[i]);
-    for (size_t i = 0; i < sizeof(k_base_trap_nrs) / sizeof(k_base_trap_nrs[0]); i++)
-        bitmap_set(k_base_trap_nrs[i]);
+    for (size_t i = 0; i < sizeof(k_base_trap_nrs) / sizeof(k_base_trap_nrs[0]); i++) {
+        int nr = k_base_trap_nrs[i];
+        /* Keep execve/execveat on kernel SIGSYS path so CLONE_VFORK children
+         * never hold a CMODX trampoline stack slot across kernel execve(). */
+        if (nr == __NR_execve || nr == __NR_execveat)
+            continue;
+        bitmap_set(nr);
+    }
     /* Signal / prctl predicated syscalls */
     bitmap_set(__NR_rt_sigaction);
     bitmap_set(__NR_rt_sigprocmask);

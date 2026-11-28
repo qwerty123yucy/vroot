@@ -87,7 +87,7 @@ console.log(\"  [PASS] Node.js 32x os.networkInterfaces() (slot GC without close
 
 cat << "EOGO" > /tmp/vr_test_rootfs/tmp/nl_check.go
 package main
-import ("fmt"; "net"; "os")
+import ("fmt"; "net"; "os"; "os/exec"; "sync")
 func main() {
     ifs, err := net.Interfaces()
     if err != nil || len(ifs) == 0 || ifs[0].Name != "lo" {
@@ -99,7 +99,21 @@ func main() {
         fmt.Fprintf(os.Stderr, "Addrs failed: %v\n", err)
         os.Exit(1)
     }
-    fmt.Printf("  [PASS] Go net.Interfaces() via emulated NETLINK_ROUTE: %s (%v)\n", ifs[0].Name, addrs)
+    var wg sync.WaitGroup
+    for w := 0; w < 4; w++ {
+        wg.Add(1)
+        go func() {
+            defer wg.Done()
+            for i := 0; i < 30; i++ {
+                if err := exec.Command("/bin/true").Run(); err != nil {
+                    fmt.Fprintf(os.Stderr, "forkExec failed: %v\n", err)
+                    os.Exit(1)
+                }
+            }
+        }()
+    }
+    wg.Wait()
+    fmt.Printf("  [PASS] Go net.Interfaces() & 120x concurrent forkExec: %s (%v)\n", ifs[0].Name, addrs)
 }
 EOGO
 chown 65534:65534 /tmp/vr_test_rootfs/tmp/nl_check.go
