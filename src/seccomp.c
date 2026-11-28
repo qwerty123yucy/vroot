@@ -1,4 +1,4 @@
-/* src/seccomp.c — Balanced-BST Seccomp-BPF filter & 512-bit trapped bitmap.
+/* src/seccomp.c — Balanced-BST Seccomp-BPF filter.
  *
  * Installed ONCE at container entry and inherited across every fork/clone/execve
  * without stacking:
@@ -10,8 +10,6 @@
  *   5. Allow all remaining syscalls (read, write, futex, epoll, mmap, clone, ...).
  */
 #include "vroot.h"
-
-uint64_t g_trapped_bitmap[VR_MAX_NR / 64];
 
 static const int k_enosys_nrs[] = {
     __NR_clone3, /* Force clone() fallback so CLONE_CLEAR_SIGHAND never wipes SIGSYS */
@@ -124,41 +122,12 @@ static const int k_id_trap_nrs[] = {
     __NR_getsockopt, /* SO_PEERCRED */
 };
 
-static inline void bitmap_set(int nr) {
-    if (nr >= 0 && nr < VR_MAX_NR)
-        g_trapped_bitmap[nr >> 6] |= (1ULL << (nr & 63));
-}
-
 bool vr_nr_is_enosys(long nr) {
     for (size_t i = 0; i < sizeof(k_enosys_nrs) / sizeof(k_enosys_nrs[0]); i++) {
         if (k_enosys_nrs[i] == nr)
             return true;
     }
     return false;
-}
-
-void vr_init_trapped_bitmap(void) {
-    memset(g_trapped_bitmap, 0, sizeof(g_trapped_bitmap));
-    for (size_t i = 0; i < sizeof(k_enosys_nrs) / sizeof(k_enosys_nrs[0]); i++)
-        bitmap_set(k_enosys_nrs[i]);
-    for (size_t i = 0; i < sizeof(k_base_trap_nrs) / sizeof(k_base_trap_nrs[0]); i++) {
-        int nr = k_base_trap_nrs[i];
-        /* Keep execve/execveat on kernel SIGSYS path so CLONE_VFORK children
-         * never hold a CMODX trampoline stack slot across kernel execve(). */
-        if (nr == __NR_execve || nr == __NR_execveat)
-            continue;
-        bitmap_set(nr);
-    }
-    /* Signal / prctl predicated syscalls */
-    bitmap_set(__NR_rt_sigaction);
-    bitmap_set(__NR_rt_sigprocmask);
-    bitmap_set(__NR_prctl);
-    if (g_cfg.id_mode != VR_ID_NONE) {
-        for (size_t i = 0; i < sizeof(k_id_trap_nrs) / sizeof(k_id_trap_nrs[0]); i++)
-            bitmap_set(k_id_trap_nrs[i]);
-        if (g_cfg.id_mode == VR_ID_STRICT)
-            bitmap_set(__NR_fstat);
-    }
 }
 
 struct bpf_entry {
@@ -212,8 +181,6 @@ static void bst_emit(struct vr_sock_filter *prog, int *idx,
 }
 
 int vr_install_seccomp(void) {
-    vr_init_trapped_bitmap();
-
     static struct bpf_entry entries[128];
     static struct vr_sock_filter prog[512];
     int n = 0;

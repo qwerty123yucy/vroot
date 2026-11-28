@@ -1,5 +1,5 @@
 /* tests/guest_torture.c — Comprehensive invariant, edge-case, concurrency,
- * CMODX live-patch, SIMD-preservation, signal-reentrancy, and multithreaded
+ * SIMD/GPR-preservation, code-integrity, signal-reentrancy, and multithreaded
  * execve test suite executed INSIDE an unprivileged isolated vroot rootfs.
  */
 #define _GNU_SOURCE
@@ -288,14 +288,14 @@ static void test_long_unix_socket(void) {
     printf("  [PASS] Suite 4: Long AF_UNIX sun_path (>108B host) & SO_PEERCRED\n");
 }
 
-/* 5. 16-Thread CMODX Live-Patch Race + SIMD/GPR Canary Verification + Dircache Churn */
+/* 5. 12-Thread Concurrent SIGSYS Trap + SIMD/GPR Canary + Code-Integrity Audit */
 static pthread_barrier_t g_bar;
 static volatile int g_churn_stop = 0;
 
-/* Fresh inline-asm `svc #0` wrapper that verifies caller-saved x9..x15 AND
- * SIMD d0..d7, d16..d19 survive both SIGSYS and CMODX-rewritten trampolines! */
+/* Fresh inline-asm `svc #0` wrapper that verifies caller-saved x9..x17 AND
+ * SIMD d0..d16 survive kernel SECCOMP_RET_TRAP (SIGSYS) without any .text mutation! */
 __attribute__((noinline))
-static long canary_svc_stat(const char *path, struct stat *st, uint64_t seed) {
+static long canary_svc_stat(const char *path, struct stat *st, uint64_t seed, uintptr_t *out_svc_pc) {
     uint64_t c9  = seed ^ 0x1111111111111111ULL;
     uint64_t c10 = seed ^ 0x2222222222222222ULL;
     uint64_t c16 = seed ^ 0x6666666666666666ULL;
@@ -315,16 +315,19 @@ static long canary_svc_stat(const char *path, struct stat *st, uint64_t seed) {
     register uint64_t r17 asm("x17") = c17;
 
     uint64_t out_d0, out_d1, out_d16;
+    uintptr_t svc_pc;
     asm volatile(
         "fmov d0, %[fd0]\n\t"
         "fmov d1, %[fd1]\n\t"
         "fmov d16, %[fd16]\n\t"
-        "svc #0\n\t"
+        "1: svc #0\n\t"
+        "adr %[spc], 1b\n\t"
         "fmov %[od0], d0\n\t"
         "fmov %[od1], d1\n\t"
         "fmov %[od16], d16\n\t"
         : "+r"(x0), "+r"(r9), "+r"(r10), "+r"(r16), "+r"(r17),
-          [od0] "=r"(out_d0), [od1] "=r"(out_d1), [od16] "=r"(out_d16)
+          [od0] "=r"(out_d0), [od1] "=r"(out_d1), [od16] "=r"(out_d16),
+          [spc] "=r"(svc_pc)
         : "r"(x1), "r"(x2), "r"(x3), "r"(x8),
           [fd0] "r"(fd0), [fd1] "r"(fd1), [fd16] "r"(fd16)
         : "memory", "v0", "v1", "v16"
@@ -336,17 +339,22 @@ static long canary_svc_stat(const char *path, struct stat *st, uint64_t seed) {
                 r16, c16, out_d0, fd0);
         abort();
     }
+    if (out_svc_pc)
+        *out_svc_pc = svc_pc;
     return x0;
 }
 
-static void *cmodx_worker(void *arg) {
+static void *trap_race_worker(void *arg) {
     uint64_t tid = (uint64_t)(uintptr_t)arg;
     pthread_barrier_wait(&g_bar);
     struct stat st;
+    uintptr_t svc_pc = 0;
     for (int i = 0; i < 4000; i++) {
-        long r = canary_svc_stat("/etc/vroot_marker", &st, (tid << 32) ^ (uint64_t)i);
+        long r = canary_svc_stat("/etc/vroot_marker", &st, (tid << 32) ^ (uint64_t)i, &svc_pc);
         CHECK(r == 0 && st.st_uid == 0, "canary_svc_stat r=%ld", r);
     }
+    CHECK(*(const uint32_t *)svc_pc == 0xd4000001U,
+          "svc #0 instruction at %p was modified: 0x%08x", (void *)svc_pc, *(const uint32_t *)svc_pc);
     return NULL;
 }
 
@@ -366,14 +374,50 @@ static void *dircache_churner(void *arg) {
     return NULL;
 }
 
-static void test_cmodx_and_simd_race(void) {
+static void verify_clean_exec_mappings(void) {
+    FILE *fp = fopen("/proc/self/smaps", "r");
+    CHECK(fp != NULL, "fopen /proc/self/smaps");
+    char line[1024];
+    bool in_exec = false;
+    char cur_hdr[1024] = {0};
+    int exec_vmas = 0;
+
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long lo = 0, hi = 0;
+        char perms[8] = {0}, path[512] = {0};
+        int n = sscanf(line, "%lx-%lx %7s %*s %*s %*s %511[^\n]", &lo, &hi, perms, path);
+        if (n >= 3 && strchr(perms, 'r') && (perms[3] == 'p' || perms[3] == 's')) {
+            in_exec = (perms[2] == 'x');
+            if (in_exec) {
+                exec_vmas++;
+                snprintf(cur_hdr, sizeof(cur_hdr), "%s", line);
+                CHECK(perms[1] != 'w', "found W+X mapping: %s", line);
+                const char *p = path;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                CHECK(*p == '/' || strcmp(p, "[vdso]") == 0,
+                      "found anonymous executable mapping: %s", line);
+            }
+            continue;
+        }
+        if (in_exec && strncmp(line, "Anonymous:", 10) == 0) {
+            unsigned long anon_kb = 0;
+            sscanf(line + 10, "%lu", &anon_kb);
+            CHECK(anon_kb == 0, "code segment has CoW anonymous pages (%lu kB): %s", anon_kb, cur_hdr);
+        }
+    }
+    fclose(fp);
+    CHECK(exec_vmas >= 2, "expected executable VMAs in /proc/self/smaps, got %d", exec_vmas);
+}
+
+static void test_trap_concurrency_and_code_integrity(void) {
     const int NWORK = 12;
     pthread_t th[NWORK], ch;
     pthread_barrier_init(&g_bar, NULL, NWORK + 1);
     g_churn_stop = 0;
 
     for (int i = 0; i < NWORK; i++)
-        CHECK(pthread_create(&th[i], NULL, cmodx_worker, (void *)(uintptr_t)(i + 1)) == 0, "pthread");
+        CHECK(pthread_create(&th[i], NULL, trap_race_worker, (void *)(uintptr_t)(i + 1)) == 0, "pthread");
     CHECK(pthread_create(&ch, NULL, dircache_churner, NULL) == 0, "churner");
 
     for (int i = 0; i < NWORK; i++)
@@ -382,7 +426,8 @@ static void test_cmodx_and_simd_race(void) {
     pthread_join(ch, NULL);
     pthread_barrier_destroy(&g_bar);
 
-    printf("  [PASS] Suite 5: 12-thread CMODX live-patch race + SIMD/GPR canary + dircache churn\n");
+    verify_clean_exec_mappings();
+    printf("  [PASS] Suite 5: 12-thread SIGSYS concurrency, SIMD/GPR canary & zero-dirty .text integrity\n");
 }
 
 /* 6. Async-Signal Reentrancy + FIFO Blocking Interrupt & siglongjmp */
@@ -559,7 +604,7 @@ int main(void) {
     test_l2s_hardlinks();
     test_creds_and_vfork();
     test_long_unix_socket();
-    test_cmodx_and_simd_race();
+    test_trap_concurrency_and_code_integrity();
     test_signal_reentrancy_and_fifo_eintr();
     test_multithread_exec_and_spawn();
     printf("=== ALL 7 TORTURE SUITES PASSED ===\n");

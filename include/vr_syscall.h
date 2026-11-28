@@ -170,8 +170,6 @@
 #define __NR_listxattrat        465
 #define __NR_removexattrat      466
 
-#define VR_MAX_NR               512
-
 /* Gate symbols in src/start.S — allowlisted by seccomp-BPF IP check */
 extern char __vr_gate_start[];
 extern char __vr_gate_end[];

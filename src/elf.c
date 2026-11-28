@@ -617,9 +617,8 @@ void vr_complete_handoff_and_jump(uintptr_t raw_sp, int handoff_fd) {
     vr_strlcpy(g_proc.host_exe, g_handoff_tmp.host_elf, sizeof(g_proc.host_exe));
     vr_strlcpy(g_proc.guest_exe, g_handoff_tmp.guest_exe, sizeof(g_proc.guest_exe));
 
-    /* Re-apply final .l2s backing resolution -> arm dontfork sentinel */
+    /* Arm dontfork sentinel & initialize per-process subsystems */
     vr_proc_arm_dontfork();
-    vr_init_trapped_bitmap();
     vr_vfs_init();
     vr_netlink_init();
     if (vr_install_sigsys_handler() < 0) {

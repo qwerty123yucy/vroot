@@ -21,7 +21,6 @@ static void print_usage(void) {
         "  -k, --kernel-release=<r>  Spoof uname kernel release (default: 6.12.0-vroot)\n"
         "  -E, --env=<KEY=VAL>       Set guest environment variable (clean env if used)\n"
         "      --clean-env           Start guest with clean environment\n"
-        "      --no-rewrite          Disable lazy CMODX svc->branch rewriting\n"
         "      --no-proc             Disable built-in /proc passthrough & synthesis\n"
         "      --no-dev              Disable built-in /dev node passthrough\n"
         "      --kill-on-exit        Run lightweight subreaper to terminate children on exit\n"
@@ -130,46 +129,12 @@ static int run_probe(void) {
     vr_dprintf(1, "  image range  : %p .. %p\n", __vr_image_start, __vr_image_end);
     vr_dprintf(1, "  gate range   : %p .. %p\n", __vr_gate_start, __vr_gate_end);
 
-    /* 1. execmem (RW -> RX) */
-    void *p = sys_mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    bool execmem_ok = false;
-    if (p != MAP_FAILED) {
-        ((uint32_t *)p)[0] = 0xd2800540U; /* mov x0, #42 */
-        ((uint32_t *)p)[1] = 0xd65f03c0U; /* ret */
-        vr_flush_icache((uintptr_t)p, (uintptr_t)p + 8);
-        if (sys_mprotect(p, 16384, PROT_READ | PROT_EXEC) == 0) {
-            int r = ((int (*)(void))p)();
-            execmem_ok = (r == 42);
-        }
-        sys_munmap(p, 16384);
-    }
-    vr_dprintf(1, "  execmem W^X  : %s\n", execmem_ok ? "ok" : "DENIED");
-
-    /* 2. /proc/self/mem FOLL_FORCE live RX patch */
-    volatile uint32_t code_page_ok = 0;
-    void *rx = sys_mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (rx != MAP_FAILED) {
-        ((uint32_t *)rx)[0] = 0xd2800020U; /* mov x0, #1 */
-        ((uint32_t *)rx)[1] = 0xd65f03c0U; /* ret */
-        vr_flush_icache((uintptr_t)rx, (uintptr_t)rx + 8);
-        if (sys_mprotect(rx, 16384, PROT_READ | PROT_EXEC) == 0) {
-            uint32_t patch = 0xd28009a0U; /* mov x0, #77 */
-            if (vr_write_self_mem((uintptr_t)rx, &patch, 4) == 0) {
-                vr_flush_icache((uintptr_t)rx, (uintptr_t)rx + 4);
-                code_page_ok = (((int (*)(void))rx)() == 77);
-            }
-        }
-        sys_munmap(rx, 16384);
-    }
-    vr_dprintf(1, "  proc/mem CMODX: %s\n", code_page_ok ? "ok" : "UNAVAILABLE");
-
-    /* 3. memfd_create */
     long mfd = VR_SYS2(__NR_memfd_create, "vr_probe", MFD_CLOEXEC);
     vr_dprintf(1, "  memfd_create : %s\n", mfd >= 0 ? "ok" : "DENIED");
     if (mfd >= 0)
         sys_close((int)mfd);
 
-    return (execmem_ok && mfd >= 0) ? 0 : 1;
+    return (mfd >= 0) ? 0 : 1;
 }
 
 static const char *find_env_val(char **envp, const char *prefix) {
@@ -344,7 +309,6 @@ int vr_main(uintptr_t *raw_sp) {
 
     g_cfg.host_uid       = sys_getuid_real();
     g_cfg.host_gid       = sys_getgid_real();
-    g_cfg.enable_rewrite = true;
     g_cfg.enable_proc    = true;
     g_cfg.enable_dev     = true;
     g_cfg.force_fake_netlink = (find_env_val(envp, "VROOT_FORCE_FAKE_NETLINK=1") != NULL);
@@ -395,16 +359,15 @@ int vr_main(uintptr_t *raw_sp) {
             kill_on_exit = true;
         } else if (vr_strcmp(a, "--clean-env") == 0) {
             clean_env = true;
-        } else if (vr_strcmp(a, "--no-rewrite") == 0) {
-            g_cfg.enable_rewrite = false;
         } else if (vr_strcmp(a, "--no-proc") == 0) {
             g_cfg.enable_proc = false;
         } else if (vr_strcmp(a, "--no-dev") == 0) {
             g_cfg.enable_dev = false;
         } else if (vr_strcmp(a, "-v") == 0 || vr_strcmp(a, "--verbose") == 0) {
             g_cfg.verbose = true;
-        } else if (vr_strcmp(a, "-L") == 0 || vr_strcmp(a, "--sysvipc") == 0) {
-            /* Accepted as compatibility no-op flags for proot CLI drop-in */
+        } else if (vr_strcmp(a, "-L") == 0 || vr_strcmp(a, "--sysvipc") == 0 ||
+                   vr_strcmp(a, "--no-rewrite") == 0) {
+            /* Accepted as compatibility no-op flags */
         } else if (vr_strcmp(a, "-r") == 0 || vr_strcmp(a, "--rootfs") == 0) {
             if (++argi >= argc) { vr_dprintf(2, "vroot: missing -r path\n"); return 1; }
             rootfs_arg = argv[argi];

@@ -310,33 +310,6 @@ void vr_dprintf(int fd, const char *fmt, ...) {
     sys_write(fd, buf, len);
 }
 
-/* AArch64 architectural cache maintenance (CTR_EL0 DminLine / IminLine) */
-void vr_flush_icache(uintptr_t start, uintptr_t end) {
-    uint64_t ctr;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    uintptr_t dline = 4UL << ((ctr >> 16) & 0xf);
-    uintptr_t iline = 4UL << (ctr & 0xf);
-
-    for (uintptr_t p = start & ~(dline - 1); p < end; p += dline)
-        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
-    __asm__ volatile("dsb ish" ::: "memory");
-
-    for (uintptr_t p = start & ~(iline - 1); p < end; p += iline)
-        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
-    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
-}
-
-int vr_write_self_mem(uintptr_t addr, const void *src, size_t len) {
-    long fd = sys_openat(AT_FDCWD, "/proc/self/mem", O_RDWR | O_CLOEXEC, 0);
-    if (fd < 0)
-        return (int)fd;
-    ssize_t w = sys_pwrite64((int)fd, src, len, (off_t)addr);
-    sys_close((int)fd);
-    if (w != (ssize_t)len)
-        return w < 0 ? (int)w : -EIO;
-    return 0;
-}
-
 static struct vr_arena   g_arena_pool[32];
 static volatile uint32_t g_arena_inuse = 0;
 

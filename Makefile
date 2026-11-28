@@ -41,7 +41,6 @@ CSRC := src/rt.c \
         src/procfs.c \
         src/netlink.c \
         src/elf.c \
-        src/rewrite.c \
         src/trap.c \
         src/main.c
 
@@ -57,6 +56,7 @@ all: $(BIN)
 $(BIN): $(OBJ) scripts/vroot.ld
 	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) -o $@ $(OBJ)
+	@chmod 0755 $@
 
 $(BUILD)/%.c.o: %.c
 	@mkdir -p $(dir $@)

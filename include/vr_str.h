@@ -22,7 +22,7 @@ void   vr_dprintf(int fd, const char *fmt, ...);
 long   vr_parse_long(const char *s, int base, const char **endp);
 uint64_t vr_hash_bytes(const void *p, size_t len);
 
-/* Spinlock & icache utilities */
+/* Spinlock */
 typedef struct { volatile uint32_t locked; } vr_spinlock_t;
 
 static inline void vr_spin_lock(vr_spinlock_t *lk) {
@@ -35,8 +35,5 @@ static inline void vr_spin_lock(vr_spinlock_t *lk) {
 static inline void vr_spin_unlock(vr_spinlock_t *lk) {
     __atomic_store_n(&lk->locked, 0u, __ATOMIC_RELEASE);
 }
-
-void vr_flush_icache(uintptr_t start, uintptr_t end);
-int  vr_write_self_mem(uintptr_t addr, const void *src, size_t len);
 
 #endif /* VR_STR_H */

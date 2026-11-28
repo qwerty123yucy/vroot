@@ -1,8 +1,4 @@
-/* src/trap.c — SIGSYS signal handler & unified syscall dispatcher.
- *
- * Shared by both execution tiers:
- *   1. SECCOMP_RET_TRAP -> SIGSYS handler (baseline & cold sites)
- *   2. Rewritten `b <trampoline>` -> vr_tramp_dispatch (hot sites, zero signal)
+/* src/trap.c — SIGSYS (SECCOMP_RET_TRAP) signal handler & syscall dispatcher.
  */
 #include "vroot.h"
 
@@ -198,8 +194,7 @@ static long handle_openat(int dfd, const char *gpath, int flags, mode_t mode) {
     }
 
     /* Release arena BEFORE blocking openat (e.g. FIFO open interrupted by siglongjmp)
-     * whenever host_path fits in a compact 128-byte stack buffer (keeps total CMODX
-     * stack depth < 550 bytes for Go 2 KiB goroutine stacks). */
+     * whenever host_path fits in a compact 128-byte stack buffer. */
     struct open_ctx octx = { flags, mode };
     size_t hlen = vr_strlen(host_path);
     if (hlen < 128) {
@@ -1261,24 +1256,6 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
         return 0;
     }
 
-    case __NR_rt_sigprocmask: {
-        int how = (int)a0;
-        const vr_sigset_t *nset = (const vr_sigset_t *)a1;
-        vr_sigset_t *oset = (vr_sigset_t *)a2;
-        size_t sz = (size_t)a3;
-        if (!nset)
-            return VR_SYS4(__NR_rt_sigprocmask, how, NULL, oset, sz);
-        if (sz != sizeof(vr_sigset_t))
-            return -EINVAL;
-        if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
-            return -EINVAL;
-        vr_sigset_t clean = *nset;
-        /* Never allow guest to block SIGSYS (blocked SECCOMP_RET_TRAP force-kills!) */
-        if (how == SIG_BLOCK || how == SIG_SETMASK)
-            clean.sig[0] &= ~(1ULL << (SIGSYS - 1));
-        return VR_SYS4(__NR_rt_sigprocmask, how, &clean, oset, sz);
-    }
-
     case __NR_prctl: {
         int opt = (int)a0;
         if (opt == PR_GET_SECCOMP)
@@ -1317,21 +1294,9 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
 
     default:
         /* Any unknown syscall caught here came from an outer Android seccomp
-         * SECCOMP_RET_TRAP policy (e.g. blocked rseq / set_robust_list): mark it
-         * in g_trapped_bitmap so CMODX fast-fails in userland, and return -ENOSYS. */
-        if (nr >= 0 && nr < VR_MAX_NR)
-            __atomic_or_fetch(&g_trapped_bitmap[nr >> 6], (1ULL << (nr & 63)), __ATOMIC_RELAXED);
+         * SECCOMP_RET_TRAP policy (e.g. blocked rseq / set_robust_list). */
         return -ENOSYS;
     }
-}
-
-/* Entry from CMODX rewritten trampoline (src/start.S) */
-void vr_tramp_dispatch(struct vr_tramp_frame *tf) {
-    int nr = (int)(int32_t)tf->regs[8];
-    long r = dispatch_syscall(nr,
-                              (long)tf->regs[0], (long)tf->regs[1], (long)tf->regs[2],
-                              (long)tf->regs[3], (long)tf->regs[4], (long)tf->regs[5]);
-    tf->regs[0] = (uint64_t)r;
 }
 
 /* Under SECCOMP_RET_TRAP -> SIGSYS, rt_sigreturn restores current->blocked from
@@ -1405,10 +1370,6 @@ static void sigsys_handler(int sig, vr_siginfo_t *info, void *ucontext_raw) {
                              (long)uc->uc_mcontext.regs[5]);
     }
     uc->uc_mcontext.regs[0] = (uint64_t)r;
-
-    /* Lazily rewrite hot `svc #0` site into `b <trampoline>` once hot */
-    if (pc >= 4)
-        vr_rewrite_maybe_patch(pc - 4);
 }
 
 int vr_install_sigsys_handler(void) {

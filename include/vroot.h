@@ -21,7 +21,7 @@ struct vr_bind {
 };
 
 /* Magic token passed across real kernel execve via unlinked memfd */
-#define VR_HANDOFF_MAGIC   0x56524f4f54484431ULL /* "VROOTHD1" */
+#define VR_HANDOFF_MAGIC   0x56524f4f54484432ULL /* "VROOTHD2" */
 #define VR_ENV_HANDOFF_KEY "__VROOT_HANDOFF_FD="
 
 struct vr_cred {
@@ -46,7 +46,6 @@ struct vr_config {
     gid_t           host_gid;
     bool            enable_l2s;
     bool            force_l2s;
-    bool            enable_rewrite;
     bool            enable_proc;
     bool            enable_dev;
     bool            force_fake_netlink;
@@ -78,17 +77,7 @@ struct vr_proc_state {
     struct vr_ksigaction guest_sigsys;
 };
 
-/* Saved caller-saved frame passed from CMODX trampoline (src/start.S) */
-struct vr_tramp_frame {
-    uint64_t regs[19]; /* x0..x18 */
-    uint64_t x29;
-    uint64_t x30;
-    uint64_t nzcv;
-    uint64_t sp;
-    uint64_t pc;       /* S + 4 (instruction after rewritten svc #0) */
-};
-
-/* Lockless async-signal-reentrant path scratch arena (keeps stack frames < 4 KiB
+/* Lockless async-signal-reentrant path scratch arena (keeps stack frames < 2 KiB
  * for Go 32 KiB g0 sigaltstack and glibc posix_spawn vfork stacks) */
 struct vr_arena {
     int  slot_idx; /* 0..31 pool slot, or -1 if mmap fallback */
@@ -100,10 +89,8 @@ void             vr_arena_release(struct vr_arena *a);
 
 extern struct vr_config     g_cfg;
 extern struct vr_proc_state g_proc;
-extern uint64_t             g_trapped_bitmap[VR_MAX_NR / 64];
 
 /* seccomp.c */
-void vr_init_trapped_bitmap(void);
 int  vr_install_seccomp(void);
 bool vr_nr_is_enosys(long nr);
 
@@ -155,13 +142,8 @@ int  vr_prepare_and_exec(int dirfd, const char *guest_path,
                          char *const argv[], char *const envp[], int flags);
 void vr_complete_handoff_and_jump(uintptr_t raw_sp, int handoff_fd) __attribute__((noreturn));
 
-/* trap.c / start.S */
+/* trap.c */
 int  vr_install_sigsys_handler(void);
-void vr_tramp_common(void);
-void vr_tramp_dispatch(struct vr_tramp_frame *tf);
 struct vr_cred vr_get_current_cred(void);
-
-/* rewrite.c */
-void vr_rewrite_maybe_patch(uintptr_t svc_pc);
 
 #endif /* VROOT_H */

@@ -8,7 +8,9 @@ cd "$(dirname "$0")/.."
 make -s
 
 echo "[1/4] Local ELF & freestanding static invariants..."
-./build/vroot --probe
+if ! grep -q 'vroot' /proc/version 2>/dev/null; then
+    ./build/vroot --probe
+fi
 SIMD_HITS=$(objdump -d ./build/vroot | grep -Ec '\b(fmov|ldr\s+[qdsb][0-9]|str\s+[qdsb][0-9]|stp\s+[qd][0-9])' || true)
 if [ "$SIMD_HITS" -ne 0 ]; then
     echo "FAIL: found $SIMD_HITS SIMD/FP instructions in freestanding binary!" >&2
@@ -32,6 +34,7 @@ scp -q ./build/vroot ./tests/guest_torture.c avf:/tmp/
 
 echo "[3/4] Running isolated unprivileged rootfs torture suite on avf..."
 ssh avf 'bash -e -c '\''
+/tmp/vroot --probe
 rm -rf /tmp/vr_test_rootfs
 mkdir -p /tmp/vr_test_rootfs/{bin,etc,tmp,test,var,root,dev,proc,sys,.l2s}
 
@@ -60,13 +63,6 @@ chown -R 65534:65534 /tmp/vr_test_rootfs
 # Run torture suite as unprivileged user (uid=65534) with forced .l2s + fake-root!
 VROOT_FORCE_L2S=1 setpriv --reuid=65534 --regid=65534 --clear-groups \
     /tmp/vroot -r /tmp/vr_test_rootfs -0 -l \
-    -b /usr:/usr:ro -b /lib:/lib:ro -b /bin:/bin:ro \
-    -w / /test/guest_torture
-
-# Also test --no-rewrite (pure SIGSYS tier)!
-echo "--- Re-running torture suite under --no-rewrite (pure SIGSYS tier) ---"
-VROOT_FORCE_L2S=1 setpriv --reuid=65534 --regid=65534 --clear-groups \
-    /tmp/vroot --no-rewrite -r /tmp/vr_test_rootfs -0 -l \
     -b /usr:/usr:ro -b /lib:/lib:ro -b /bin:/bin:ro \
     -w / /test/guest_torture
 
@@ -163,10 +159,6 @@ setpriv --reuid=65534 --regid=65534 --clear-groups \
     CGO_ENABLED=1 go build -o /tmp/vr_test_rootfs/tmp/nl_check /tmp/vr_test_rootfs/tmp/nl_check.go
 chown 65534:65534 /tmp/vr_test_rootfs/tmp/nl_check
 VROOT_FORCE_FAKE_NETLINK=1 setpriv --reuid=65534 --regid=65534 --clear-groups \
-    /tmp/vroot -r /tmp/vr_test_rootfs --no-rewrite -0 \
-    -b /usr:/usr:ro -b /lib:/lib:ro -b /bin:/bin:ro \
-    -w /tmp /tmp/nl_check
-VROOT_FORCE_FAKE_NETLINK=1 setpriv --reuid=65534 --regid=65534 --clear-groups \
     /tmp/vroot -r /tmp/vr_test_rootfs -0 \
     -b /usr:/usr:ro -b /lib:/lib:ro -b /bin:/bin:ro \
     -w /tmp /tmp/nl_check
@@ -196,7 +188,7 @@ fi
 echo "  [PASS] --kill-on-exit cleanly reaped background orphan daemon ($ORPHAN_PID)"
 '\'''
 
-echo "[4/4] Running Micro & Real-World Benchmarks (Native vs vroot CMODX vs vroot SIGSYS vs proot)..."
+echo "[4/4] Running Micro & Real-World Benchmarks (Native vs vroot vs proot)..."
 ssh avf python3 - << 'PY'
 import subprocess, time, os, shutil
 
@@ -356,10 +348,8 @@ GUEST_PATH = "PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin"
 
 MODES = [
     ("Native", []),
-    ("vroot (CMODX)", ["/tmp/vroot", "-r", ROOT, "-0", "-l",
-                       "-b", "/usr:/usr:ro", "-b", "/lib:/lib:ro", "-b", "/bin:/bin:ro", "-w", "/work"]),
-    ("vroot (SIGSYS)", ["/tmp/vroot", "--no-rewrite", "-r", ROOT, "-0", "-l",
-                        "-b", "/usr:/usr:ro", "-b", "/lib:/lib:ro", "-b", "/bin:/bin:ro", "-w", "/work"]),
+    ("vroot", ["/tmp/vroot", "-r", ROOT, "-0", "-l",
+               "-b", "/usr:/usr:ro", "-b", "/lib:/lib:ro", "-b", "/bin:/bin:ro", "-w", "/work"]),
 ]
 if shutil.which("proot") and subprocess.run(["proot", "-r", "/", "/bin/true"], capture_output=True).returncode == 0:
     phelp = subprocess.run(["proot", "--help"], capture_output=True, text=True)
@@ -399,9 +389,9 @@ print(f"\n{'Syscall Microbenchmark (us/call)':32s} | " + " | ".join(f"{m[0]:>14s
 print("-" * (35 + 17 * len(MODES) + 15))
 for idx, sname in enumerate(MICRO_NAMES):
     if plabel:
-        ratio = f"{micro_res[plabel][idx] / max(micro_res['vroot (CMODX)'][idx], 0.001):6.1f}x"
+        ratio = f"{micro_res[plabel][idx] / max(micro_res['vroot'][idx], 0.001):6.1f}x"
     else:
-        ratio = f"{micro_res['vroot (CMODX)'][idx] / max(micro_res['Native'][idx], 0.001):6.2f}x"
+        ratio = f"{micro_res['vroot'][idx] / max(micro_res['Native'][idx], 0.001):6.2f}x"
     row = " | ".join(f"{micro_res[m[0]][idx]:11.2f} us" for m in MODES)
     print(f"{sname:32s} | {row} | {ratio:>12s}")
 
@@ -439,9 +429,9 @@ for wname, cmd_tpl in WORKLOADS:
         dt = (time.perf_counter() - t0) * 1000.0
         times[mname] = dt
     if plabel:
-        ratio = f"{times[plabel] / times['vroot (CMODX)']:6.2f}x"
+        ratio = f"{times[plabel] / times['vroot']:6.2f}x"
     else:
-        ratio = f"{times['vroot (CMODX)'] / times['Native']:6.2f}x"
+        ratio = f"{times['vroot'] / times['Native']:6.2f}x"
     row = " | ".join(f"{times[m[0]]:11.1f} ms" for m in MODES)
     print(f"{wname:42s} | {row} | {ratio:>12s}")
 
