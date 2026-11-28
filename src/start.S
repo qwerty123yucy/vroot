@@ -96,7 +96,7 @@ vr_enter_guest:
  * vr_tramp_common atomically switches sp onto a dedicated 16 KiB stack in
  * g_tstack_pool[32] before invoking C code.
  */
-    .balign 8
+    .balign 16
     .global vr_svc_tramp_tpl
     .global vr_svc_tramp_back1
     .global vr_svc_tramp_back2

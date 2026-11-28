@@ -24,7 +24,7 @@ extern char vr_svc_tramp_tpl_end[];
 #define SVC0_INSN        0xd4000001U
 #define B_OPCODE         0x14000000U
 #define BRK0_INSN        0xd4200000U
-#define BRANCH_MAX_DELTA (124L * 1024 * 1024) /* Conservative margin inside +-128 MiB */
+#define BRANCH_MAX_DELTA (127L * 1024 * 1024) /* Conservative margin inside +-128 MiB */
 
 #define SITE_TABLE_SZ    512
 #define MAX_POOLS        32
@@ -46,8 +46,18 @@ struct tramp_pool {
 
 static struct svc_site   g_sites[SITE_TABLE_SZ];
 static struct tramp_pool g_pools[MAX_POOLS];
-static int               g_npools = 0;
+static volatile int      g_npools = 0;
 static vr_spinlock_t     g_pool_lock;
+
+static bool is_in_tramp_pool(uintptr_t addr) {
+    int n = __atomic_load_n(&g_npools, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) {
+        uintptr_t base = g_pools[i].base;
+        if (addr >= base && addr < base + POOL_SIZE)
+            return true;
+    }
+    return false;
+}
 
 static uint32_t encode_b(uintptr_t from, uintptr_t to) {
     int64_t delta = (int64_t)to - (int64_t)from;
@@ -110,7 +120,7 @@ static uintptr_t alloc_tramp_near(uintptr_t svc_pc, size_t slot_sz) {
         return 0;
 
     /* 2. Allocate new 16 KiB RX pool near svc_pc using progressive address hints
-     * (extends out to +-123 MiB so 250+ MiB binaries like agy find free VA space). */
+     * (extends out to +-126 MiB so 250+ MiB binaries like agy find free VA space). */
     static const int64_t k_offsets[] = {
         -(16L  << 20),  (16L  << 20),
         -(32L  << 20),  (32L  << 20),
@@ -119,6 +129,7 @@ static uintptr_t alloc_tramp_near(uintptr_t svc_pc, size_t slot_sz) {
         -(112L << 20),  (112L << 20),
         -(120L << 20),  (120L << 20),
         -(123L << 20),  (123L << 20),
+        -(126L << 20),  (126L << 20),
         -(4L   << 20),  (4L   << 20),
     };
 
@@ -152,9 +163,10 @@ static uintptr_t alloc_tramp_near(uintptr_t svc_pc, size_t slot_sz) {
             continue;
         }
 
-        int idx = g_npools++;
+        int idx = g_npools;
         g_pools[idx].base = (uintptr_t)p;
         g_pools[idx].used = slot_sz;
+        __atomic_store_n(&g_npools, idx + 1, __ATOMIC_RELEASE);
         return (uintptr_t)p;
     }
 
@@ -167,6 +179,9 @@ void vr_rewrite_maybe_patch(uintptr_t svc_pc) {
     if ((svc_pc & 3) != 0)
         return;
     if (svc_pc >= (uintptr_t)__vr_image_start && svc_pc < (uintptr_t)__vr_image_end)
+        return;
+    /* Never chain-patch `.Lpassthrough` svc #0 inside our own trampoline pools */
+    if (is_in_tramp_pool(svc_pc))
         return;
     /* Never patch inside a vfork() child sharing parent VM */
     if (vr_in_vfork_child())

@@ -87,8 +87,46 @@ console.log(\"  [PASS] Node.js 32x os.networkInterfaces() (slot GC without close
 
 cat << "EOGO" > /tmp/vr_test_rootfs/tmp/nl_check.go
 package main
-import ("fmt"; "net"; "os"; "os/exec"; "sync")
+
+/*
+#include <pthread.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void *c_sig_worker(void *arg) {
+    (void)arg;
+    sigset_t empty;
+    sigemptyset(&empty);
+    pthread_sigmask(SIG_SETMASK, &empty, NULL);
+    for (int i = 0; i < 60; i++) {
+        struct stat st;
+        stat("/etc/vroot_marker", &st);
+        usleep(500);
+    }
+    return NULL;
+}
+
+static void spawn_c_pthreads(void) {
+    for (int i = 0; i < 2; i++) {
+        pthread_t th;
+        pthread_create(&th, NULL, c_sig_worker, NULL);
+        pthread_detach(th);
+    }
+}
+*/
+import "C"
+
+import ("fmt"; "net"; "os"; "os/exec"; "os/signal"; "sync"; "syscall")
+
+var hugeSpan [260 << 20]byte // Match 250+ MiB PIE binary span (like agy)
+
 func main() {
+    hugeSpan[0] = 1
+    sigCh := make(chan os.Signal, 8)
+    signal.Notify(sigCh, syscall.SIGWINCH, syscall.SIGUSR1)
+    C.spawn_c_pthreads()
+
     ifs, err := net.Interfaces()
     if err != nil || len(ifs) == 0 || ifs[0].Name != "lo" {
         fmt.Fprintf(os.Stderr, "net.Interfaces failed: %v %+v\n", err, ifs)
@@ -102,25 +140,32 @@ func main() {
     var wg sync.WaitGroup
     for w := 0; w < 4; w++ {
         wg.Add(1)
-        go func() {
+        go func(id int) {
             defer wg.Done()
             for i := 0; i < 30; i++ {
+                if id == 0 {
+                    _ = syscall.Kill(os.Getpid(), syscall.SIGWINCH)
+                }
                 if err := exec.Command("/bin/true").Run(); err != nil {
                     fmt.Fprintf(os.Stderr, "forkExec failed: %v\n", err)
                     os.Exit(1)
                 }
             }
-        }()
+        }(w)
     }
     wg.Wait()
-    fmt.Printf("  [PASS] Go net.Interfaces() & 120x concurrent forkExec: %s (%v)\n", ifs[0].Name, addrs)
+    fmt.Printf("  [PASS] CGo 260MiB net.Interfaces(), C-pthread SIGWINCH & 120x forkExec: %s (%v, %d)\n", ifs[0].Name, addrs, hugeSpan[0])
 }
 EOGO
 chown 65534:65534 /tmp/vr_test_rootfs/tmp/nl_check.go
 setpriv --reuid=65534 --regid=65534 --clear-groups \
-    env GOCACHE=/tmp/gocache /usr/local/go/bin/go build -o /tmp/vr_test_rootfs/tmp/nl_check /tmp/vr_test_rootfs/tmp/nl_check.go 2>/dev/null || \
-    go build -o /tmp/vr_test_rootfs/tmp/nl_check /tmp/vr_test_rootfs/tmp/nl_check.go
+    env CGO_ENABLED=1 GOCACHE=/tmp/gocache /usr/local/go/bin/go build -o /tmp/vr_test_rootfs/tmp/nl_check /tmp/vr_test_rootfs/tmp/nl_check.go 2>/dev/null || \
+    CGO_ENABLED=1 go build -o /tmp/vr_test_rootfs/tmp/nl_check /tmp/vr_test_rootfs/tmp/nl_check.go
 chown 65534:65534 /tmp/vr_test_rootfs/tmp/nl_check
+VROOT_FORCE_FAKE_NETLINK=1 setpriv --reuid=65534 --regid=65534 --clear-groups \
+    /tmp/vroot -r /tmp/vr_test_rootfs --no-rewrite -0 \
+    -b /usr:/usr:ro -b /lib:/lib:ro -b /bin:/bin:ro \
+    -w /tmp /tmp/nl_check
 VROOT_FORCE_FAKE_NETLINK=1 setpriv --reuid=65534 --regid=65534 --clear-groups \
     /tmp/vroot -r /tmp/vr_test_rootfs -0 \
     -b /usr:/usr:ro -b /lib:/lib:ro -b /bin:/bin:ro \

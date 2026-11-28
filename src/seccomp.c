@@ -4,7 +4,7 @@
  * without stacking:
  *   1. Kill non-AArch64 ABIs.
  *   2. Allow any syscall whose instruction pointer lies in [__vr_gate_start, __vr_gate_end).
- *   3. Argument-predicated fast allow for non-SIGSYS rt_sigaction, query-only
+ *   3. Argument-predicated fast allow for query-only rt_sigaction, query-only
  *      rt_sigprocmask, and hot prctl ops (e.g. PR_SET_VMA_ANON_NAME).
  *   4. O(log N) binary search tree over ENOSYS & SECCOMP_RET_TRAP syscall numbers.
  *   5. Allow all remaining syscalls (read, write, futex, epoll, mmap, clone, ...).
@@ -270,10 +270,15 @@ int vr_install_seccomp(void) {
     /* 3. Load syscall nr (offset 0) */
     prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct vr_seccomp_data, nr));
 
-    /* 3a. rt_sigaction(signum, ...): trap ONLY when signum == SIGSYS */
-    prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigaction, 0, 4);
+    /* 3a. rt_sigaction(signum, act, oact, sz): trap when signum == SIGSYS OR
+     * act != NULL (so vroot strips SIGSYS from every handler's sa_mask!). */
+    prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigaction, 0, 8);
     prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct vr_seccomp_data, args[0]));
-    prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIGSYS, 1, 0);
+    prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIGSYS, 5, 0);
+    prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct vr_seccomp_data, args[1]));
+    prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3);
+    prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct vr_seccomp_data, args[1]) + 4);
+    prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1);
     prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
 

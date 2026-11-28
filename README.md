@@ -39,7 +39,7 @@ Custom Termux（`targetSdk=28`）的应用私有目录（`/data/data/com.termux/
   - `getpid() == init_pid` 为同进程线程；
   - `getpid() != init_pid` 且 `msync == -ENOMEM` 为拥有独立地址空间的 `fork` 子进程（原地提升 `init_pid` 并重设哨兵页）；
   - `getpid() != init_pid` 且 `msync == 0` 为共享父进程地址空间的 `vfork` 子进程（凭据写入独立的按 PID 隔离槽位，且禁止在 `vfork` 子进程中触发 CMODX 代码改写）。
-- **信号重入与 `siglongjmp` 安全性**：阻塞型 `openat`（如命名管道 FIFO）与套接字调用在进入内核阻塞前先行释放 `vr_arena` 槽位，即使信号处理器调用 `siglongjmp` 非局部跳出也不会泄漏暂存槽位；对 `clone3` 返回 `ENOSYS` 使 libc 回退至 `clone`，防止 `CLONE_CLEAR_SIGHAND` 在 `posix_spawn` 子进程中清空 `SIGSYS` 处理器。
+- **信号掩码不变量、重入与 `siglongjmp` 安全性（[seccomp.c](src/seccomp.c)、[trap.c](src/trap.c)）**：在容器入口、`rt_sigprocmask`（含 `SIGSYS` 陷入路径对 `uc_sigmask` 的原地更新）及所有带非空 `act` 的 `rt_sigaction` 中统一剥离 `SIGSYS` 屏蔽位，保证任何异步信号处理器（如 Go `cgoSigtramp -> needm` 或 C/C++ 信号链）执行期间 `SIGSYS` 始终处于未阻塞状态，不会因内核 `force_sig_seccomp` 触发 `SIG_DFL` 终止；阻塞型 `openat`（如命名管道 FIFO）与套接字调用在进入内核阻塞前先行释放 `vr_arena` 槽位，即使信号处理器调用 `siglongjmp` 非局部跳出也不会泄漏暂存槽位；对 `clone3` 返回 `ENOSYS` 使 libc 回退至 `clone`，防止 `CLONE_CLEAR_SIGHAND` 在 `posix_spawn` 子进程中清空 `SIGSYS` 处理器。
 - **既有容器生态兼容**：
   - **两级 `.l2s` 硬链接（[l2s.c](src/l2s.c)）**：直接读写 `proot-distro` 现有的 `<link> -> .l2s.<stem> -> .l2s.<stem>.<NNNN>` 结构，支持 `st_nlink` 还原、`O_NOFOLLOW` 安全打开以及跨目录迁移后的旧绝对路径解析；
   - **超长路径 `AF_UNIX`（[trap.c](src/trap.c)）**：宿主机翻译路径超过 `sun_path` 108 字节上限时，自动以 `O_PATH` 打开父目录并通过 `/proc/self/fd/<dfd>/<leaf>` 绑定/连接，同时在 `getsockname`/`accept`/`recvfrom` 中还原客户机路径；

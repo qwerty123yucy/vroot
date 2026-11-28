@@ -426,6 +426,10 @@ static void *fifo_poker(void *p) {
 
 static void test_signal_reentrancy_and_fifo_eintr(void) {
     struct sigaction sa = { .sa_handler = reentrant_sigusr1, .sa_flags = SA_NODEFER };
+    /* Explicitly set all bits (including SIGSYS!) in sa_mask: vroot MUST strip SIGSYS
+     * during rt_sigaction so cold SECCOMP_RET_TRAP syscalls inside the handler never
+     * trigger kernel force_sig_seccomp SIG_DFL termination ("Bad system call"). */
+    sigfillset(&sa.sa_mask);
     CHECK(sigaction(SIGUSR1, &sa, NULL) == 0, "sigaction SIGUSR1");
 
     struct sig_spam_arg arg = { getpid(), (pid_t)syscall(SYS_gettid), 0 };

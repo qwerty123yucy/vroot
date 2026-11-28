@@ -1237,15 +1237,26 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
     /* --- Signal & Seccomp Virtualization --- */
     case __NR_rt_sigaction: {
         int sig = (int)a0;
-        if (sig != SIGSYS)
-            return VR_SYS4(__NR_rt_sigaction, a0, a1, a2, a3);
-        if ((size_t)a3 != sizeof(vr_sigset_t))
+        const struct vr_ksigaction *act = (const struct vr_ksigaction *)a1;
+        struct vr_ksigaction *oact = (struct vr_ksigaction *)a2;
+        size_t sz = (size_t)a3;
+        if (sz != sizeof(vr_sigset_t))
             return -EINVAL;
+        if (sig != SIGSYS) {
+            if (!act)
+                return VR_SYS4(__NR_rt_sigaction, sig, NULL, oact, sz);
+            struct vr_ksigaction clean_act = *act;
+            /* Never allow any signal handler's sa_mask to block SIGSYS; otherwise
+             * any SECCOMP_RET_TRAP inside or chained from that handler force-kills! */
+            clean_act.mask.sig[0] &= ~(1ULL << (SIGSYS - 1));
+            return VR_SYS4(__NR_rt_sigaction, sig, &clean_act, oact, sz);
+        }
         vr_spin_lock(&g_proc.sig_lock);
-        if (a2)
-            *(struct vr_ksigaction *)a2 = g_proc.guest_sigsys;
-        if (a1)
-            g_proc.guest_sigsys = *(const struct vr_ksigaction *)a1;
+        struct vr_ksigaction prev_sa = g_proc.guest_sigsys;
+        if (act)
+            g_proc.guest_sigsys = *act;
+        if (oact)
+            *oact = prev_sa;
         vr_spin_unlock(&g_proc.sig_lock);
         return 0;
     }
@@ -1258,6 +1269,8 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
         if (!nset)
             return VR_SYS4(__NR_rt_sigprocmask, how, NULL, oset, sz);
         if (sz != sizeof(vr_sigset_t))
+            return -EINVAL;
+        if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
             return -EINVAL;
         vr_sigset_t clean = *nset;
         /* Never allow guest to block SIGSYS (blocked SECCOMP_RET_TRAP force-kills!) */
@@ -1304,7 +1317,10 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
 
     default:
         /* Any unknown syscall caught here came from an outer Android seccomp
-         * SECCOMP_RET_TRAP policy (e.g. blocked set_robust_list): fail-soft ENOSYS. */
+         * SECCOMP_RET_TRAP policy (e.g. blocked rseq / set_robust_list): mark it
+         * in g_trapped_bitmap so CMODX fast-fails in userland, and return -ENOSYS. */
+        if (nr >= 0 && nr < VR_MAX_NR)
+            __atomic_or_fetch(&g_trapped_bitmap[nr >> 6], (1ULL << (nr & 63)), __ATOMIC_RELAXED);
         return -ENOSYS;
     }
 }
@@ -1406,5 +1422,12 @@ int vr_install_sigsys_handler(void) {
      * remain interruptible; -ffixed-x28 preserves Go's g register everywhere. */
     sa.mask.sig[0] = (1ULL << (23 - 1));
 
-    return (int)VR_SYS4(__NR_rt_sigaction, SIGSYS, &sa, NULL, sizeof(vr_sigset_t));
+    int r = (int)VR_SYS4(__NR_rt_sigaction, SIGSYS, &sa, NULL, sizeof(vr_sigset_t));
+    if (r < 0)
+        return r;
+
+    /* Ensure SIGSYS starts unblocked even if an outer launcher had it masked */
+    vr_sigset_t unblk = { .sig = { (1ULL << (SIGSYS - 1)) } };
+    VR_SYS4(__NR_rt_sigprocmask, SIG_UNBLOCK, &unblk, NULL, sizeof(vr_sigset_t));
+    return 0;
 }
