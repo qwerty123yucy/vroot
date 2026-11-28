@@ -95,15 +95,14 @@ make test       # 运行二进制不变量检查；若可连接原生内核主�
 打开外层原生 Termux 会话，执行：
 
 ```bash
-bash "$PREFIX/var/lib/proot-distro/installed-rootfs/debian/root/vroot/scripts/install-termux.sh"
+bash "$PREFIX/var/lib/proot-distro/containers/debian/rootfs/root/vroot/scripts/install-termux.sh"
 ```
 
-安装完成后可先运行 `vroot --probe` 校验宿主机 `execmem`、`/proc/self/mem` 与 `memfd_create` 状态，随后直接复用现有 Debian 根文件系统启动（无需重装容器，可与原 `debian-us` 并存切换）：
+安装完成后会部署 `$PREFIX/bin/vroot`、`$PREFIX/bin/vroot-debian`（含别名 `debian-vr`），并自动执行 `vroot --probe` 校验宿主机 `execmem`、`/proc/self/mem` 与 `memfd_create` 状态。随后可直接复用现有 Debian 根文件系统启动（行为严格对齐 `debian-us` 的 `--isolated`、Locale 与 `America/Los_Angeles` 时区初始化，可与原 `debian-us` 并存切换）：
 
 ```bash
-vroot-debian                        # 进入隔离的交互式 Debian bash 会话
-vroot-debian rg -n "pattern" /root  # 直接在容器内执行单条命令
-vroot-debian apt update             # 自动启用 --strict-id0 兼容 dpkg/apt fd 属主检查
+debian-vr                           # 对标 debian-us：进入隔离的交互式 Debian bash -i 会话
+debian-vr rg -n "pattern" /root     # 直接在相同隔离环境内执行单条命令
 ```
 
 ### 4.2 常用命令行参数

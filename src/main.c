@@ -443,13 +443,23 @@ int vr_main(uintptr_t *raw_sp) {
     }
 
     /* Set up /dev/shm backing directory when host lacks /dev/shm (e.g. Android) */
-    struct vr_stat shm_st;
-    if (sys_newfstatat(AT_FDCWD, "/dev/shm", &shm_st, 0) == 0 && S_ISDIR(shm_st.st_mode)) {
-        vr_strlcpy(g_cfg.shm_host, "/dev/shm", sizeof(g_cfg.shm_host));
-    } else {
-        vr_snprintf(g_cfg.shm_host, sizeof(g_cfg.shm_host), "%s/tmp/.vroot-shm",
-                    g_cfg.rootfs_len == 1 ? "" : g_cfg.rootfs);
-        VR_SYS3(__NR_mkdirat, AT_FDCWD, g_cfg.shm_host, 01777);
+    bool has_shm_bind = false;
+    for (uint16_t i = 0; i < g_cfg.nbinds; i++) {
+        if (vr_strcmp(g_cfg.binds[i].guest, "/dev/shm") == 0) {
+            vr_strlcpy(g_cfg.shm_host, g_cfg.binds[i].host, sizeof(g_cfg.shm_host));
+            has_shm_bind = true;
+            break;
+        }
+    }
+    if (!has_shm_bind) {
+        struct vr_stat shm_st;
+        if (sys_newfstatat(AT_FDCWD, "/dev/shm", &shm_st, 0) == 0 && S_ISDIR(shm_st.st_mode)) {
+            vr_strlcpy(g_cfg.shm_host, "/dev/shm", sizeof(g_cfg.shm_host));
+        } else {
+            vr_snprintf(g_cfg.shm_host, sizeof(g_cfg.shm_host), "%s/tmp/.vroot-shm",
+                        g_cfg.rootfs_len == 1 ? "" : g_cfg.rootfs);
+            VR_SYS3(__NR_mkdirat, AT_FDCWD, g_cfg.shm_host, 01777);
+        }
     }
 
     /* Sort binds longest-guest-path first so deeper mounts take precedence */

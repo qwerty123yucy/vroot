@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Install static vroot binary and vroot-debian launcher into native Termux $PREFIX/bin.
+# Install static vroot binary and vroot-debian / debian-vr launcher into native Termux $PREFIX/bin.
 set -euo pipefail
 
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
@@ -12,9 +12,10 @@ if [ ! -x "$REPO_DIR/build/vroot" ]; then
 fi
 
 install -m 0755 "$REPO_DIR/build/vroot" "$PREFIX/bin/vroot"
-install -m 0755 "$REPO_DIR/scripts/vroot-debian" "$PREFIX/bin/vroot-debian"
+install -m 0700 "$REPO_DIR/scripts/vroot-debian" "$PREFIX/bin/vroot-debian"
+ln -sf vroot-debian "$PREFIX/bin/debian-vr"
 
 echo "Installed:"
 echo "  $PREFIX/bin/vroot"
-echo "  $PREFIX/bin/vroot-debian"
+echo "  $PREFIX/bin/vroot-debian (alias: debian-vr)"
 "$PREFIX/bin/vroot" --probe
