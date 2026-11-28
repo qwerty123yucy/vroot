@@ -282,6 +282,16 @@ static int kill_reparented_children(pid_t self_pid) {
 
 /* Subreaper parent for --kill-on-exit */
 static int run_subreaper_supervisor(pid_t child_pid) {
+    /* Ignore TTY interrupt/job-control signals in the outer supervisor so
+     * pressing Ctrl+C / Ctrl+\ / Ctrl+Z during `debian-vr <cmd>` never kills
+     * or stops the supervisor while the guest foreground process handles it. */
+    struct vr_ksigaction sa_ign;
+    memset(&sa_ign, 0, sizeof(sa_ign));
+    sa_ign.handler = SIG_IGN;
+    static const int k_tty_sigs[] = { SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU };
+    for (size_t i = 0; i < sizeof(k_tty_sigs) / sizeof(k_tty_sigs[0]); i++)
+        VR_SYS4(__NR_rt_sigaction, k_tty_sigs[i], &sa_ign, NULL, sizeof(vr_sigset_t));
+
     int exit_code = 0;
     for (;;) {
         int status = 0;

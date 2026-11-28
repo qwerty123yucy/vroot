@@ -291,6 +291,10 @@ static int resolve_l2s_backing(const char *l2s_target, char host_out[VR_PATH_MAX
     }
     if (!p && vr_strncmp(l2s_target, ".l2s.", 5) == 0)
         p = l2s_target;
+    if (!p && g_cfg.l2s_len > 0 &&
+        vr_strncmp(l2s_target, g_cfg.l2s_dir, g_cfg.l2s_len) == 0 &&
+        l2s_target[g_cfg.l2s_len] == '/')
+        p = l2s_target + g_cfg.l2s_len + 1;
     if (!p)
         return -EINVAL;
 
