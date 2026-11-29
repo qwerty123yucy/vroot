@@ -10,7 +10,7 @@
 `proot` 依赖外部 tracer 进程通过 `ptrace(PTRACE_SYSCALL)` 拦截系统调用：被追踪线程每次进入和退出受控系统调用都会暂停并唤醒 tracer 进程，单次调用伴随 4 次跨进程上下文切换及 `PTRACE_PEEKDATA`/`POKEDATA` 远程内存读写。在本机 Android 16 Termux `proot` 实测中，单次 `getuid`（`-0`）耗时约 `50–79 µs`，`stat` / `lstat` 耗时约 `86–124 µs`，`open+close` 耗时约 `95–180 µs`，导致 `git status`、`rg`、Python 包导入、C/Go 编译与压缩包解压明显受阻。
 
 ### 1.2 为何采用纯进程内 `SECCOMP_RET_TRAP` + 真实内核 `execve`
-部分开源无 `ptrace` 方案假设宿主目录带有 `MNT_NOEXEC`，进而在用户态完全模拟 `execve` 或原地修补客户机指令流。这类做法要么迫使运行时手工模拟多线程 `de_thread`（向同组线程广播信号自毁）、全局拦截 `ppoll`/`epoll_pwait`、把动态库复制到匿名内存，要么在内存中分配匿名 `PROT_EXEC` 跳板页并改写客户机 `.text` 代码页（产生写时复制脏页并可能干扰客户端自身的代码段完整性校验）。
+部分开源无 `ptrace` 方案假设宿主目录带有 `MNT_NOEXEC`，进而在用户态完全模拟 `execve`：这迫使运行时手工模拟多线程 `de_thread`（向同组线程广播信号自毁）、全局拦截 `ppoll`/`epoll_pwait`、把动态库复制到匿名内存，难以低成本保持 `vfork`、文件页缓存共享与 `/proc/<pid>/cmdline` 的原生内核语义。
 
 Custom Termux（`targetSdk=28`）可直接从应用数据目录执行二进制；而在标准现代 Android（`targetSdk=29..36`，`untrusted_app` 域）下，将 `vroot` 本体作为 `libvroot.so` 置于 APK `nativeLibraryDir`（`apk_data_file`）即可合法执行真实内核 `execve()`，客户机 ELF 与动态库则通过 `app_data_file` 上的 `mmap(PROT_READ | PROT_EXEC, MAP_PRIVATE)`（及可选匿名 `execmem` 自动回退）加载。基于这一前提，`vroot` 将职责收敛到无代码修改的最小闭环：
 
@@ -24,8 +24,13 @@ Custom Termux（`targetSdk=28`）可直接从应用数据目录执行二进制�
 2. **真实内核 `execve` 与匿名 `memfd` 交接（[elf.c](src/elf.c)）**  
    Guest 调用 `execve`/`execveat` 时，`vr_prepare_and_exec` 在不改动任何共享进程状态的前提下完成客户机路径翻译、`#!` 脚本链展开以及目标 ELF 与 `PT_INTERP`（如 `/lib/ld-linux-aarch64.so.1`）头部校验；校验通过后将配置与虚拟凭据写入匿名 `memfd`，对 `vroot` 自身发起真实内核 `execve`。多线程 `de_thread` 清理、`CLONE_VFORK` 父进程唤醒、`FD_CLOEXEC` 关闭、信号处理器与定时器重置、`/proc/<pid>/cmdline` 更新由 Linux 内核原生完成；新映像启动后直接通过文件映射加载 `ET_EXEC` / `ET_DYN` 段并修补栈上 `auxv`。
 
-3. **零代码改写与页缓存纯净性**  
-   运行时不扫描、不修补客户机 `.text` 指令，也不分配任何匿名 `PROT_EXEC` 内存或访问 `/proc/self/mem`。所有客户机可执行文件与动态库均保持原始只读文件映射（`Private_Dirty = 0`），既保留多进程间的内核页缓存共享，也与具备 `.text` 段哈希或内存映射校验的客户端完全兼容。
+3. **零代码改写与关于修改 `.text` 热补丁的取舍**  
+   默认文件映射路径下，运行时不扫描、不修补客户机 `.text` 指令，客户机可执行文件与动态库保持原始只读文件映射（`Private_Dirty = 0`）。  
+   在现有架构上，**可以通过修改客户机 `.text` 代码段的方式实现纯用户态系统调用快速分发**（例如对累计触发 `SIGSYS` 达到阈值的热调用点，通过 `/proc/self/mem` 与 ARMv8-A `CTR_EL0` 缓存维护指令将 `svc #0` 原地替换为跳向 `±128 MiB` 跳板页的 `b <trampoline>`，省去内核信号帧投递与 `rt_sigreturn` 往返；前期实测可将单次 `getuid` 降至 `0.03 µs`、`fstatat` 降至 `0.69 µs`，高并发 Go 元数据遍历耗时缩短约一半），**但当前主线暂不采用该机制，原因是**：
+   - **破坏只读代码页共享并增加敏感机制依赖**：原地改写 `.text` 会触发写时复制产生进程私有脏页（`Private_Dirty > 0`），失去多进程间的内核页缓存共享与内存承压时的干净页直接丢弃能力，同时强依赖匿名 `PROT_EXEC`（`execmem`）跳板页分配与 `/proc/self/mem` 写入权限；
+   - **干扰客户端自身的代码段完整性校验**：部分带自检逻辑的二进制、运行时或栈回溯器会校验 `.text` 段哈希或可执行映射属性，改写指令流可能引发校验报错；
+   - **常规工作负载的端到端综合收益有限**：在 `ripgrep`、Python 启动、归档解压与 GCC 编译等常见负载中，跳板页分配、`/proc/self/mem` 写入与指令缓存同步的初始化开销会抵消热路径节省（前期原型实测 GCC 编译仅快约 `4%`，短生命周期进程反而略慢于纯 `SIGSYS`）；
+   - **引入额外的小栈与 `vfork` 并发复杂度**：用户态跳板无法像 `SIGSYS` 那样由内核经 `SA_ONSTACK` 自动切入信号栈，面对 Go `//go:nosplit` 极小栈（`128 B`）与共享父进程地址空间的 `vfork` 子进程时，需要额外维护专用栈切换池与跨进程改写互斥。
 
 ---
 
