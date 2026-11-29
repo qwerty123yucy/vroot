@@ -225,6 +225,25 @@ static inline long sys_readlinkat(int dfd, const char *path, char *buf, size_t s
 static inline void *sys_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
     return (void *)VR_SYS6(__NR_mmap, addr, len, prot, flags, fd, off);
 }
+static inline bool vr_mmap_failed(const void *p) {
+    return (uintptr_t)p >= (uintptr_t)-4095L;
+}
+static inline void vr_sync_icache(const void *addr, size_t len) {
+    if (len == 0)
+        return;
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    size_t dline = 4UL << ((ctr >> 16) & 0xfUL);
+    size_t iline = 4UL << (ctr & 0xfUL);
+    uintptr_t start = (uintptr_t)addr;
+    uintptr_t end   = start + len;
+    for (uintptr_t p = start & ~(dline - 1); p < end; p += dline)
+        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (uintptr_t p = start & ~(iline - 1); p < end; p += iline)
+        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+}
 static inline long sys_munmap(void *addr, size_t len) {
     return VR_SYS2(__NR_munmap, addr, len);
 }

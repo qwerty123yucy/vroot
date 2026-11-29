@@ -267,6 +267,18 @@ int vr_install_seccomp(void) {
     prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
 
+    /* 3d. Optional future-Android fallback: if host blocks file-backed PROT_EXEC on
+     *     app_data_file, trap ONLY non-anonymous PROT_EXEC mmap() calls (0 overhead otherwise). */
+    if (g_cfg.anon_exec_fallback) {
+        prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 6);
+        prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct vr_seccomp_data, args[2]));
+        prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 2);
+        prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct vr_seccomp_data, args[3]));
+        prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_ANONYMOUS, 0, 1);
+        prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+
     /* 4. Emit balanced BST + terminal return instructions */
     int tree_len = bst_size(0, n);
     int allow_idx  = idx + tree_len;

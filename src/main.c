@@ -134,7 +134,38 @@ static int run_probe(void) {
     if (mfd >= 0)
         sys_close((int)mfd);
 
+    void *ax = sys_mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    bool execmem_ok = false;
+    if (!vr_mmap_failed(ax)) {
+        execmem_ok = (sys_mprotect(ax, 4096, PROT_READ | PROT_EXEC) == 0);
+        sys_munmap(ax, 4096);
+    }
+    vr_dprintf(1, "  anon execmem : %s\n", execmem_ok ? "ok" : "DENIED");
+
     return (mfd >= 0) ? 0 : 1;
+}
+
+static bool probe_file_prot_exec_blocked(const char *dir_path) {
+    struct vr_arena *ar = vr_arena_acquire();
+    if (!ar)
+        return false;
+    char *p = ar->buf[0];
+    vr_snprintf(p, VR_PATH_MAX, "%s/.vr_xprobe.%d", dir_path, sys_getpid());
+    long fd = sys_openat(AT_FDCWD, p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        vr_arena_release(ar);
+        return false;
+    }
+    VR_SYS3(__NR_unlinkat, AT_FDCWD, p, 0);
+    char zero = 0;
+    sys_write((int)fd, &zero, 1);
+    void *m = sys_mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, (int)fd, 0);
+    sys_close((int)fd);
+    vr_arena_release(ar);
+    if (vr_mmap_failed(m))
+        return ((long)m == -EACCES || (long)m == -EPERM);
+    sys_munmap(m, 4096);
+    return false;
 }
 
 static const char *find_env_val(char **envp, const char *prefix) {
@@ -313,6 +344,7 @@ int vr_main(uintptr_t *raw_sp) {
     g_cfg.enable_dev     = true;
     g_cfg.force_fake_netlink = (find_env_val(envp, "VROOT_FORCE_FAKE_NETLINK=1") != NULL);
     g_cfg.force_l2s          = (find_env_val(envp, "VROOT_FORCE_L2S=1") != NULL);
+    g_cfg.anon_exec_fallback = (find_env_val(envp, "VROOT_FORCE_ANON_EXEC=1") != NULL);
     vr_strlcpy(g_cfg.uname_release, "6.12.0-vroot", sizeof(g_cfg.uname_release));
 
     if (resolve_host_path("/proc/self/exe", g_cfg.self_exe) < 0) {
@@ -524,6 +556,11 @@ int vr_main(uintptr_t *raw_sp) {
         }
         vr_arena_release(ar);
     }
+
+    /* Auto-enable anonymous PROT_EXEC fallback only if host SELinux blocks
+     * file-backed mmap(PROT_EXEC) on app_data_file (zero overhead today). */
+    if (!g_cfg.anon_exec_fallback && g_cfg.shm_host[0] != '\0')
+        g_cfg.anon_exec_fallback = probe_file_prot_exec_blocked(g_cfg.shm_host);
 
     /* Install SIGSYS handler & single container-wide Seccomp-BPF filter */
     if (vr_install_sigsys_handler() < 0) {

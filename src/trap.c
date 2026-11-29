@@ -807,10 +807,25 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
         if (rc < 0) OUT(rc);
         OUT(VR_SYS3(__NR_mkdirat, AT_FDCWD, host1, a2));
 
-    case __NR_mknodat:
+    case __NR_mknodat: {
         rc = vr_translate_path((int)a0, (const char *)a1, VR_RES_CREATE, host1, NULL);
         if (rc < 0) OUT(rc);
-        OUT(VR_SYS4(__NR_mknodat, AT_FDCWD, host1, a2, a3));
+        long r = VR_SYS4(__NR_mknodat, AT_FDCWD, host1, a2, a3);
+        if ((r == -EPERM || r == -EACCES) && g_cfg.id_mode != VR_ID_NONE &&
+            (S_ISCHR((mode_t)a2) || S_ISBLK((mode_t)a2))) {
+            struct vr_cred cr = vr_get_current_cred();
+            if (cr.euid == 0 || cr.caps_effective) {
+                long fd = VR_SYS4(__NR_openat, AT_FDCWD, host1,
+                                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                                  (mode_t)a2 & 0777);
+                if (fd >= 0) {
+                    sys_close((int)fd);
+                    OUT(0);
+                }
+            }
+        }
+        OUT(r);
+    }
 
     case __NR_unlinkat: {
         rc = vr_translate_path((int)a0, (const char *)a1, VR_RES_NOFOLLOW, host1, NULL);
@@ -915,7 +930,13 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
                 aux[rl] = '\0';
                 if (!vr_is_l2s_target(aux))
                     OUT(-EOPNOTSUPP);
-                vr_translate_path((int)a0, (const char *)a1, VR_RES_FOLLOW, host1, NULL);
+                struct vr_stat st;
+                if (vr_translate_path((int)a0, (const char *)a1, VR_RES_FOLLOW, host2, NULL) == 0 &&
+                    sys_newfstatat(AT_FDCWD, host2, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    vr_strlcpy(host1, host2, VR_PATH_MAX);
+                } else {
+                    OUT(0);
+                }
             }
         }
         long r = VR_SYS4(__NR_fchmodat, AT_FDCWD, host1, a2, 0);
@@ -935,8 +956,12 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
             ssize_t rl = sys_readlinkat(AT_FDCWD, host1, aux, VR_PATH_MAX - 1);
             if (rl > 0) {
                 aux[rl] = '\0';
-                if (vr_is_l2s_target(aux))
-                    vr_translate_path((int)a0, (const char *)a1, VR_RES_FOLLOW, host1, NULL);
+                struct vr_stat st;
+                if (vr_is_l2s_target(aux) &&
+                    vr_translate_path((int)a0, (const char *)a1, VR_RES_FOLLOW, host2, NULL) == 0 &&
+                    sys_newfstatat(AT_FDCWD, host2, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    vr_strlcpy(host1, host2, VR_PATH_MAX);
+                }
             }
         }
         OUT(VR_SYS4(__NR_utimensat, AT_FDCWD, host1, a2, AT_SYMLINK_NOFOLLOW));
@@ -1080,6 +1105,52 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
         return -ENOSYS;
 
     /* --- Exec & Process --- */
+    case __NR_mmap: {
+        void  *addr  = (void *)a0;
+        size_t len   = (size_t)a1;
+        int    prot  = (int)a2;
+        int    flags = (int)a3;
+        int    fd    = (int)a4;
+        off_t  off   = (off_t)a5;
+
+        if ((flags & MAP_SHARED) || (flags & MAP_ANONYMOUS) || !(prot & PROT_EXEC) || len == 0)
+            return VR_SYS6(__NR_mmap, a0, a1, a2, a3, a4, a5);
+        if (fd < 0)
+            return -EBADF;
+        struct vr_stat st;
+        long sr = sys_fstat(fd, &st);
+        if (sr < 0)
+            return sr;
+        if (!S_ISREG(st.st_mode))
+            return VR_SYS6(__NR_mmap, a0, a1, a2, a3, a4, a5);
+
+        int anon_flags = (flags | MAP_ANONYMOUS) & ~0x0800; /* strip MAP_DENYWRITE */
+        void *m = sys_mmap(addr, len, PROT_READ | PROT_WRITE, anon_flags, -1, 0);
+        if (vr_mmap_failed(m))
+            return (long)m;
+
+        size_t done = 0;
+        while (done < len) {
+            ssize_t r = sys_pread64(fd, (char *)m + done, len - done, off + (off_t)done);
+            if (r < 0) {
+                if (r == -EINTR)
+                    continue;
+                sys_munmap(m, len);
+                return r;
+            }
+            if (r == 0)
+                break;
+            done += (size_t)r;
+        }
+        vr_sync_icache(m, len);
+        long mp = sys_mprotect(m, len, prot);
+        if (mp < 0) {
+            sys_munmap(m, len);
+            return mp;
+        }
+        return (long)m;
+    }
+
     case __NR_execve:
         return vr_prepare_and_exec(AT_FDCWD, (const char *)a0,
                                    (char *const *)a1, (char *const *)a2, 0);
@@ -1179,10 +1250,19 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
         if (vr_netlink_is_fake((int)a0))
             return vr_netlink_getsockname((int)a0, (void *)a1, (socklen_t *)a2);
         /* fall through */
-    case __NR_getpeername:
+    case __NR_getpeername: {
+        long r = VR_SYS3(nr, a0, a1, a2);
+        if (r >= 0 && a1 && a2)
+            detranslate_returned_sockaddr((int)a0, (void *)a1, (socklen_t *)a2);
+        return r;
+    }
+
     case __NR_accept:
     case __NR_accept4: {
-        long r = VR_SYS4(nr, a0, a1, a2, a3);
+        /* Android Zygote seccomp blocks legacy __NR_accept (202) with -ENOSYS;
+         * translate __NR_accept to __NR_accept4 (242) with flags=0. */
+        long flags = (nr == __NR_accept) ? 0 : a3;
+        long r = VR_SYS4(__NR_accept4, a0, a1, a2, flags);
         if (r >= 0 && a1 && a2)
             detranslate_returned_sockaddr((int)a0, (void *)a1, (socklen_t *)a2);
         return r;

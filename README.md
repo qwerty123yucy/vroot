@@ -12,7 +12,7 @@
 ### 1.2 为何采用纯进程内 `SECCOMP_RET_TRAP` + 真实内核 `execve`
 部分开源无 `ptrace` 方案假设宿主目录带有 `MNT_NOEXEC`，进而在用户态完全模拟 `execve` 或原地修补客户机指令流。这类做法要么迫使运行时手工模拟多线程 `de_thread`（向同组线程广播信号自毁）、全局拦截 `ppoll`/`epoll_pwait`、把动态库复制到匿名内存，要么在内存中分配匿名 `PROT_EXEC` 跳板页并改写客户机 `.text` 代码页（产生写时复制脏页并可能干扰客户端自身的代码段完整性校验）。
 
-Custom Termux（`targetSdk=28`）的应用私有目录（`/data/data/com.termux/files`）支持原生内核 `execve()` 与文件映射 `mmap(PROT_EXEC)`。基于这一真实前提，`vroot` 将职责收敛到无代码修改的最小闭环（核心头文件与源码共约 5.9K 行 C + 87 行汇编）：
+Custom Termux（`targetSdk=28`）可直接从应用数据目录执行二进制；而在标准现代 Android（`targetSdk=29..36`，`untrusted_app` 域）下，将 `vroot` 本体作为 `libvroot.so` 置于 APK `nativeLibraryDir`（`apk_data_file`）即可合法执行真实内核 `execve()`，客户机 ELF 与动态库则通过 `app_data_file` 上的 `mmap(PROT_READ | PROT_EXEC, MAP_PRIVATE)`（及可选匿名 `execmem` 自动回退）加载。基于这一前提，`vroot` 将职责收敛到无代码修改的最小闭环：
 
 1. **单一非堆叠平衡二叉树 Seccomp-BPF（[seccomp.c](src/seccomp.c)）**  
    容器入口一次性安装，后续子进程直接继承，过滤器栈深度恒为 `1`：
@@ -156,7 +156,7 @@ debian-vr rg -n "pattern" /root     # 直接在相同隔离环境内执行单条
 
 ## 6. 适用条件与已知边界
 
-1. **宿主执行权限前提**：`vroot` 依赖宿主根文件系统所在挂载点未挂载 `MS_NOEXEC`（Custom Termux `targetSdk=28` 的 `/data/data/com.termux/files` 满足），无需 SELinux `execmem` 权限或 `/proc/self/mem` 写入权限。
+1. **宿主执行权限边界**：在 `targetSdk >= 29`（如 `vroot-app` `targetSdk=35`）宿主中，`vroot` 二进制须位于 APK `nativeLibraryDir`（`apk_data_file`）以满足 SELinux `execute_no_trans` 要求；客户机根文件系统位于应用私有目录（`app_data_file`），默认使用文件映射 `PROT_EXEC`，若宿主环境限制文件 `PROT_EXEC` 则自动回退至匿名 `execmem` 映射（亦可设 `VROOT_FORCE_ANON_EXEC=1` 显式启用）。
 2. **安全边界定位**：与 `proot` 相同，`vroot` 用于非特权开发环境下的文件系统路径重定位与伪 root 兼容，**不是安全隔离沙箱**；被加载的客户机代码与运行时处于同一进程地址空间，不应用于隔离不可信恶意二进制。
 3. **`-0` 与 `--strict-id0` 的分工**：日常开发、Agent 运行、编译与检索可使用 `-0`（`fstat(fd)` 完全直通内核）；运行 `dpkg` / `apt` 等会校验已打开文件描述符 `st_uid == 0` 的程序时使用 `--strict-id0`（`vroot-debian` 默认开启 `--strict-id0` 以兼顾包管理命令）。
 4. **不支持嵌套于 `proot` 内部运行**：`proot` 的 `ptrace` 追踪器会吞掉被追踪进程的 `SIGSYS` 信号，因此需在外层原生 Termux 会话中直接运行 `vroot` / `vroot-debian`。

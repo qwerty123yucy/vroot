@@ -120,6 +120,8 @@ typedef uint32_t socklen_t;
 #define S_ISLNK(m)  (((m) & S_IFMT) == S_IFLNK)
 #define S_ISREG(m)  (((m) & S_IFMT) == S_IFREG)
 #define S_ISDIR(m)  (((m) & S_IFMT) == S_IFDIR)
+#define S_ISCHR(m)  (((m) & S_IFMT) == S_IFCHR)
+#define S_ISBLK(m)  (((m) & S_IFMT) == S_IFBLK)
 
 /* mmap / mprotect / memfd */
 #define PROT_NONE       0x0
@@ -389,6 +391,7 @@ struct vr_sock_fprog {
 #define BPF_JEQ  0x10
 #define BPF_JGT  0x20
 #define BPF_JGE  0x30
+#define BPF_JSET 0x40
 #define BPF_K    0x00
 #define BPF_RET  0x06
 

@@ -437,7 +437,24 @@ int vr_prepare_and_exec(int dirfd, const char *guest_path,
     #undef SCRATCH_ALLOC
 }
 
-/* File-backed PT_LOAD mapper for guest main ELF or PT_INTERP */
+static int pread_upto_eof(int fd, void *buf, size_t max_len, off_t off) {
+    size_t done = 0;
+    while (done < max_len) {
+        ssize_t r = sys_pread64(fd, (char *)buf + done, max_len - done, off + (off_t)done);
+        if (r < 0) {
+            if (r == -EINTR)
+                continue;
+            return (int)r;
+        }
+        if (r == 0)
+            break;
+        done += (size_t)r;
+    }
+    return 0;
+}
+
+/* File-backed PT_LOAD mapper for guest main ELF or PT_INTERP (with automatic
+ * anonymous execmem fallback if host SELinux denies file PROT_EXEC). */
 static int map_elf_binary(const char *host_path, uintptr_t pie_hint, struct elf_loaded *out) {
     memset(out, 0, sizeof(*out));
     long fd = sys_openat(AT_FDCWD, host_path, O_RDONLY | O_CLOEXEC, 0);
@@ -528,27 +545,62 @@ static int map_elf_binary(const char *host_path, uintptr_t pie_hint, struct elf_
         int map_prot = (need_bss_pad && !(prot & PROT_WRITE)) ? (prot | PROT_WRITE) : prot;
 
         if (filesz_pg > 0) {
-            void *m = sys_mmap((void *)seg_start, filesz_pg, map_prot,
-                               MAP_PRIVATE | MAP_FIXED, (int)fd, file_off);
-            if (m == MAP_FAILED) {
-                vr_arena_release(ar);
-                sys_close((int)fd);
-                return -ENOMEM;
+            bool use_anon_exec = g_cfg.anon_exec_fallback && ((map_prot & PROT_EXEC) != 0);
+            void *m = MAP_FAILED;
+            if (!use_anon_exec) {
+                m = sys_mmap((void *)seg_start, filesz_pg, map_prot,
+                             MAP_PRIVATE | MAP_FIXED, (int)fd, file_off);
+                if (vr_mmap_failed(m) && ((map_prot & PROT_EXEC) != 0) &&
+                    ((long)m == -EACCES || (long)m == -EPERM)) {
+                    use_anon_exec = true;
+                }
             }
-            if (need_bss_pad) {
-                uintptr_t bss_lo = load_bias + ph->p_vaddr + ph->p_filesz;
-                uintptr_t bss_hi = seg_start + filesz_pg;
-                if (bss_hi > bss_lo)
-                    memset((void *)bss_lo, 0, bss_hi - bss_lo);
-                if (map_prot != prot)
-                    sys_mprotect((void *)seg_start, filesz_pg, prot);
+            if (use_anon_exec) {
+                m = sys_mmap((void *)seg_start, filesz_pg, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                if (vr_mmap_failed(m)) {
+                    vr_arena_release(ar);
+                    sys_close((int)fd);
+                    return (int)(long)m;
+                }
+                if (pread_upto_eof((int)fd, (void *)seg_start, filesz_pg, file_off) < 0) {
+                    vr_arena_release(ar);
+                    sys_close((int)fd);
+                    return -EIO;
+                }
+                if (need_bss_pad) {
+                    uintptr_t bss_lo = load_bias + ph->p_vaddr + ph->p_filesz;
+                    uintptr_t bss_hi = seg_start + filesz_pg;
+                    if (bss_hi > bss_lo)
+                        memset((void *)bss_lo, 0, bss_hi - bss_lo);
+                }
+                vr_sync_icache((void *)seg_start, filesz_pg);
+                if (sys_mprotect((void *)seg_start, filesz_pg, prot) < 0) {
+                    vr_arena_release(ar);
+                    sys_close((int)fd);
+                    return -EACCES;
+                }
+            } else {
+                if (vr_mmap_failed(m)) {
+                    vr_arena_release(ar);
+                    sys_close((int)fd);
+                    return -ENOMEM;
+                }
+                if (need_bss_pad) {
+                    uintptr_t bss_lo = load_bias + ph->p_vaddr + ph->p_filesz;
+                    uintptr_t bss_hi = seg_start + filesz_pg;
+                    if (bss_hi > bss_lo)
+                        memset((void *)bss_lo, 0, bss_hi - bss_lo);
+                    if (map_prot != prot)
+                        sys_mprotect((void *)seg_start, filesz_pg, prot);
+                }
             }
         }
 
         if (memsz_pg > filesz_pg) {
             void *am = sys_mmap((void *)(seg_start + filesz_pg), memsz_pg - filesz_pg,
                                 prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-            if (am == MAP_FAILED) {
+            if (vr_mmap_failed(am)) {
                 vr_arena_release(ar);
                 sys_close((int)fd);
                 return -ENOMEM;

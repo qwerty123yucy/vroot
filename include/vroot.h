@@ -21,7 +21,7 @@ struct vr_bind {
 };
 
 /* Magic token passed across real kernel execve via unlinked memfd */
-#define VR_HANDOFF_MAGIC   0x56524f4f54484432ULL /* "VROOTHD2" */
+#define VR_HANDOFF_MAGIC   0x56524f4f54484433ULL /* "VROOTHD3" */
 #define VR_ENV_HANDOFF_KEY "__VROOT_HANDOFF_FD="
 
 struct vr_cred {
@@ -49,6 +49,7 @@ struct vr_config {
     bool            enable_proc;
     bool            enable_dev;
     bool            force_fake_netlink;
+    bool            anon_exec_fallback;
     bool            verbose;
     struct vr_bind  binds[VR_MAX_BINDS];
 };
