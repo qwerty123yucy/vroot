@@ -526,74 +526,172 @@ static long handle_unix_sockaddr_call(long nr, int sockfd, const void *addr, soc
     return ret;
 }
 
-static void write_unix_sockaddr_bounded(struct vr_sockaddr_un *un,
-                                        socklen_t *addrlen_ptr,
+static void write_unix_sockaddr_bounded(void *dst_addr,
+                                        socklen_t *dst_len_ptr,
                                         socklen_t orig_cap,
                                         const char *guest_path) {
+    struct vr_sockaddr_un out_un;
     const socklen_t sun_off = (socklen_t)offsetof(struct vr_sockaddr_un, sun_path);
     size_t glen = vr_strlen(guest_path);
-    if (glen >= sizeof(un->sun_path))
-        glen = sizeof(un->sun_path) - 1;
+    if (glen >= sizeof(out_un.sun_path))
+        glen = sizeof(out_un.sun_path) - 1;
     socklen_t full_len = (socklen_t)(sun_off + glen + 1);
-    if (orig_cap > sun_off) {
-        size_t avail = (size_t)(orig_cap - sun_off);
-        if (avail > sizeof(un->sun_path))
-            avail = sizeof(un->sun_path);
-        size_t copy_n = (glen + 1 <= avail) ? (glen + 1) : avail;
-        memcpy(un->sun_path, guest_path, copy_n);
-    }
-    *addrlen_ptr = full_len;
+    memset(&out_un, 0, sizeof(out_un));
+    out_un.sun_family = AF_UNIX;
+    memcpy(out_un.sun_path, guest_path, glen + 1);
+    socklen_t copy_n = (full_len < orig_cap) ? full_len : orig_cap;
+    if (copy_n > 0)
+        memcpy(dst_addr, &out_un, copy_n);
+    *dst_len_ptr = full_len;
 }
 
-static void detranslate_returned_sockaddr(int sockfd, void *addr,
-                                          socklen_t *addrlen_ptr,
-                                          socklen_t orig_cap) {
+static void detranslate_sockaddr_to_caller(int sockfd,
+                                           const void *src_addr,
+                                           socklen_t src_len,
+                                           void *dst_addr,
+                                           socklen_t *dst_len_ptr,
+                                           socklen_t orig_cap) {
     const socklen_t sun_off = (socklen_t)offsetof(struct vr_sockaddr_un, sun_path);
-    if (!addr || !addrlen_ptr || *addrlen_ptr <= sun_off || orig_cap <= sun_off)
+    if (!src_addr || !dst_addr || !dst_len_ptr)
         return;
-    struct vr_sockaddr_un *un = (struct vr_sockaddr_un *)addr;
-    if (un->sun_family != AF_UNIX || un->sun_path[0] != '/')
-        return;
-    socklen_t copied_len = (*addrlen_ptr < orig_cap) ? *addrlen_ptr : orig_cap;
-    size_t max_p = (size_t)(copied_len - sun_off);
-    char hpath[128];
-    size_t n = vr_strnlen(un->sun_path, max_p < 108 ? max_p : 108);
-    memcpy(hpath, un->sun_path, n);
-    hpath[n] = '\0';
 
-    if (vr_strncmp(hpath, "/proc/self/fd/", 14) == 0 ||
-        (n < 14 && vr_strncmp(hpath, "/proc/self/fd/", n) == 0)) {
-        char saved_gpath[108];
-        bool matched = false;
-        vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_long_unix_lock);
-        for (int i = 0; i < 16; i++) {
-            if (g_long_unix[i].fd > 0) {
-                const char *hleaf = vr_strrchr(hpath, '/');
-                const char *gleaf = vr_strrchr(g_long_unix[i].guest_path, '/');
-                if (g_long_unix[i].fd == sockfd ||
-                    (n >= 14 && hleaf && gleaf && vr_strcmp(hleaf, gleaf) == 0)) {
-                    vr_strlcpy(saved_gpath, g_long_unix[i].guest_path, sizeof(saved_gpath));
-                    matched = true;
-                    break;
+    if (src_len > sun_off) {
+        const struct vr_sockaddr_un *un = (const struct vr_sockaddr_un *)src_addr;
+        if (un->sun_family == AF_UNIX && un->sun_path[0] == '/') {
+            size_t max_p = (size_t)(src_len - sun_off);
+            char hpath[128];
+            size_t n = vr_strnlen(un->sun_path, max_p < 108 ? max_p : 108);
+            memcpy(hpath, un->sun_path, n);
+            hpath[n] = '\0';
+
+            if (vr_strncmp(hpath, "/proc/self/fd/", 14) == 0) {
+                char saved_gpath[108];
+                bool matched = false;
+                vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_long_unix_lock);
+                for (int i = 0; i < 16; i++) {
+                    if (g_long_unix[i].fd > 0) {
+                        const char *hleaf = vr_strrchr(hpath, '/');
+                        const char *gleaf = vr_strrchr(g_long_unix[i].guest_path, '/');
+                        if (g_long_unix[i].fd == sockfd ||
+                            (hleaf && gleaf && vr_strcmp(hleaf, gleaf) == 0)) {
+                            vr_strlcpy(saved_gpath, g_long_unix[i].guest_path, sizeof(saved_gpath));
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                vr_spin_unlock_irqrestore(&g_long_unix_lock, saved_mask);
+                if (matched) {
+                    write_unix_sockaddr_bounded(dst_addr, dst_len_ptr, orig_cap, saved_gpath);
+                    return;
                 }
             }
-        }
-        vr_spin_unlock_irqrestore(&g_long_unix_lock, saved_mask);
-        if (matched) {
-            write_unix_sockaddr_bounded(un, addrlen_ptr, orig_cap, saved_gpath);
-            return;
+
+            struct vr_arena *ar = vr_arena_acquire();
+            if (ar) {
+                char *gpath = ar->buf[0];
+                vr_detranslate_path(hpath, gpath);
+                size_t glen = vr_strlen(gpath);
+                if (glen < sizeof(un->sun_path)) {
+                    write_unix_sockaddr_bounded(dst_addr, dst_len_ptr, orig_cap, gpath);
+                    vr_arena_release(ar);
+                    return;
+                }
+                vr_arena_release(ar);
+            }
         }
     }
 
-    struct vr_arena *ar = vr_arena_acquire();
-    if (!ar)
-        return;
-    char *gpath = ar->buf[0];
-    vr_detranslate_path(hpath, gpath);
-    size_t glen = vr_strlen(gpath);
-    if (glen < sizeof(un->sun_path))
-        write_unix_sockaddr_bounded(un, addrlen_ptr, orig_cap, gpath);
-    vr_arena_release(ar);
+    if (src_addr != dst_addr) {
+        socklen_t copy_n = (src_len < orig_cap) ? src_len : orig_cap;
+        if (copy_n > 0)
+            memcpy(dst_addr, src_addr, copy_n);
+        *dst_len_ptr = src_len;
+    }
+}
+
+static long handle_sockaddr_out_3or4(int nr, long a0, void *addr,
+                                     socklen_t *addrlen_ptr, long flags, bool has_flags) {
+    if (!addr || !addrlen_ptr) {
+        return has_flags ? VR_SYS4(nr, a0, addr, addrlen_ptr, flags)
+                         : VR_SYS3(nr, a0, addr, addrlen_ptr);
+    }
+    socklen_t orig_cap = *addrlen_ptr;
+    if (orig_cap < sizeof(struct vr_sockaddr_un)) {
+        uint8_t kbuf[128];
+        socklen_t klen = sizeof(kbuf);
+        long r = has_flags ? VR_SYS4(nr, a0, kbuf, &klen, flags)
+                           : VR_SYS3(nr, a0, kbuf, &klen);
+        if (r >= 0)
+            detranslate_sockaddr_to_caller((int)a0, kbuf, klen, addr, addrlen_ptr, orig_cap);
+        return r;
+    }
+    long r = has_flags ? VR_SYS4(nr, a0, addr, addrlen_ptr, flags)
+                       : VR_SYS3(nr, a0, addr, addrlen_ptr);
+    if (r >= 0)
+        detranslate_sockaddr_to_caller((int)a0, addr, *addrlen_ptr, addr, addrlen_ptr, orig_cap);
+    return r;
+}
+
+static long handle_recvfrom_sockaddr(long a0, long a1, long a2, long a3,
+                                     void *addr, socklen_t *addrlen_ptr) {
+    if (!addr || !addrlen_ptr || vr_netlink_is_fake((int)a0)) {
+        long r = VR_SYS6(__NR_recvfrom, a0, a1, a2, a3, addr, addrlen_ptr);
+        if (r >= 0 && addr && addrlen_ptr && vr_netlink_is_fake((int)a0))
+            vr_netlink_fix_recvfrom((int)a0, addr, addrlen_ptr);
+        return r;
+    }
+    socklen_t orig_cap = *addrlen_ptr;
+    if (orig_cap < sizeof(struct vr_sockaddr_un)) {
+        uint8_t kbuf[128];
+        socklen_t klen = sizeof(kbuf);
+        long r = VR_SYS6(__NR_recvfrom, a0, a1, a2, a3, kbuf, &klen);
+        if (r >= 0)
+            detranslate_sockaddr_to_caller((int)a0, kbuf, klen, addr, addrlen_ptr, orig_cap);
+        return r;
+    }
+    long r = VR_SYS6(__NR_recvfrom, a0, a1, a2, a3, addr, addrlen_ptr);
+    if (r >= 0)
+        detranslate_sockaddr_to_caller((int)a0, addr, *addrlen_ptr, addr, addrlen_ptr, orig_cap);
+    return r;
+}
+
+static long handle_recvmsg_sockaddr(long a0, struct vr_msghdr *m, long a2) {
+    if (!m || !m->msg_name || vr_netlink_is_fake((int)a0)) {
+        socklen_t orig_namelen = m ? m->msg_namelen : 0;
+        long r = VR_SYS3(__NR_recvmsg, a0, m, a2);
+        if (r >= 0 && m && m->msg_name && orig_namelen > 0 && vr_netlink_is_fake((int)a0)) {
+            socklen_t cap = orig_namelen;
+            vr_netlink_fix_recvfrom((int)a0, m->msg_name, &cap);
+            m->msg_namelen = cap;
+        }
+        return r;
+    }
+    socklen_t orig_namelen = m->msg_namelen;
+    if (orig_namelen < sizeof(struct vr_sockaddr_un)) {
+        struct vr_msghdr mcopy = *m;
+        uint8_t kbuf[128];
+        mcopy.msg_name    = kbuf;
+        mcopy.msg_namelen = sizeof(kbuf);
+        long r = VR_SYS3(__NR_recvmsg, a0, &mcopy, a2);
+        if (r >= 0) {
+            m->msg_controllen = mcopy.msg_controllen;
+            m->msg_flags      = mcopy.msg_flags;
+            if (mcopy.msg_namelen > 0) {
+                detranslate_sockaddr_to_caller((int)a0, kbuf, mcopy.msg_namelen,
+                                               m->msg_name, &m->msg_namelen, orig_namelen);
+            } else {
+                m->msg_namelen = 0;
+            }
+        }
+        return r;
+    }
+    long r = VR_SYS3(__NR_recvmsg, a0, m, a2);
+    if (r >= 0 && m->msg_namelen > 0) {
+        detranslate_sockaddr_to_caller((int)a0, m->msg_name, m->msg_namelen,
+                                       m->msg_name, &m->msg_namelen, orig_namelen);
+    }
+    return r;
 }
 
 static long dispatch_cred_syscall(int nr, long a0, long a1, long a2) {
@@ -1303,55 +1401,22 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
         if (vr_netlink_is_fake((int)a0))
             return vr_netlink_getsockname((int)a0, (void *)a1, (socklen_t *)a2);
         /* fall through */
-    case __NR_getpeername: {
-        socklen_t orig_cap = (a1 && a2) ? *(const socklen_t *)a2 : 0;
-        long r = VR_SYS3(nr, a0, a1, a2);
-        if (r >= 0 && a1 && a2)
-            detranslate_returned_sockaddr((int)a0, (void *)a1, (socklen_t *)a2, orig_cap);
-        return r;
-    }
+    case __NR_getpeername:
+        return handle_sockaddr_out_3or4(nr, a0, (void *)a1, (socklen_t *)a2, 0, false);
 
     case __NR_accept:
     case __NR_accept4: {
         /* Android Zygote seccomp blocks legacy __NR_accept (202) with -ENOSYS;
          * translate __NR_accept to __NR_accept4 (242) with flags=0. */
-        socklen_t orig_cap = (a1 && a2) ? *(const socklen_t *)a2 : 0;
         long flags = (nr == __NR_accept) ? 0 : a3;
-        long r = VR_SYS4(__NR_accept4, a0, a1, a2, flags);
-        if (r >= 0 && a1 && a2)
-            detranslate_returned_sockaddr((int)a0, (void *)a1, (socklen_t *)a2, orig_cap);
-        return r;
+        return handle_sockaddr_out_3or4(__NR_accept4, a0, (void *)a1, (socklen_t *)a2, flags, true);
     }
 
-    case __NR_recvfrom: {
-        socklen_t orig_cap = (a4 && a5) ? *(const socklen_t *)a5 : 0;
-        long r = VR_SYS6(__NR_recvfrom, a0, a1, a2, a3, a4, a5);
-        if (r >= 0 && a4 && a5) {
-            if (vr_netlink_is_fake((int)a0))
-                vr_netlink_fix_recvfrom((int)a0, (void *)a4, (socklen_t *)a5);
-            else
-                detranslate_returned_sockaddr((int)a0, (void *)a4, (socklen_t *)a5, orig_cap);
-        }
-        return r;
-    }
+    case __NR_recvfrom:
+        return handle_recvfrom_sockaddr(a0, a1, a2, a3, (void *)a4, (socklen_t *)a5);
 
-    case __NR_recvmsg: {
-        socklen_t orig_namelen = a1 ? ((const struct vr_msghdr *)a1)->msg_namelen : 0;
-        long r = VR_SYS3(__NR_recvmsg, a0, a1, a2);
-        if (r >= 0 && a1) {
-            struct vr_msghdr *m = (struct vr_msghdr *)a1;
-            if (m->msg_name && orig_namelen > 0) {
-                if (vr_netlink_is_fake((int)a0)) {
-                    socklen_t cap = orig_namelen;
-                    vr_netlink_fix_recvfrom((int)a0, m->msg_name, &cap);
-                    m->msg_namelen = cap;
-                } else if (m->msg_namelen > 0) {
-                    detranslate_returned_sockaddr((int)a0, m->msg_name, &m->msg_namelen, orig_namelen);
-                }
-            }
-        }
-        return r;
-    }
+    case __NR_recvmsg:
+        return handle_recvmsg_sockaddr(a0, (struct vr_msghdr *)a1, a2);
 
     case __NR_getsockopt: {
         long r = VR_SYS5(__NR_getsockopt, a0, a1, a2, a3, a4);

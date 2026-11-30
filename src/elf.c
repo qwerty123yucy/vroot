@@ -53,36 +53,23 @@ static int pread_exact(int fd, void *buf, size_t n, off_t off) {
     return 0;
 }
 
-/* Validate ELF64 AArch64 header and extract PT_INTERP if present (side-effect-free) */
-static int probe_elf_file(const char *host_path, char interp_out[VR_PATH_MAX],
-                          bool *has_interp_out, struct vr_stat *st_out) {
-    long fd = sys_openat(AT_FDCWD, host_path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0)
-        return (int)fd;
-
+/* Validate an already-open ELF64 AArch64 FD and extract PT_INTERP (side-effect-free).
+ * Caller retains ownership of fd regardless of return value. */
+static int probe_elf_fd(int fd, char interp_out[VR_PATH_MAX],
+                        bool *has_interp_out, struct vr_stat *st_out) {
     struct vr_stat st;
-    int rc = (int)sys_fstat((int)fd, &st);
-    if (rc < 0) {
-        sys_close((int)fd);
+    int rc = (int)sys_fstat(fd, &st);
+    if (rc < 0)
         return rc;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        sys_close((int)fd);
+    if (!S_ISREG(st.st_mode) || (st.st_mode & 0111) == 0)
         return -EACCES;
-    }
-    if ((st.st_mode & 0111) == 0) {
-        sys_close((int)fd);
-        return -EACCES;
-    }
     if (st_out)
         *st_out = st;
 
     vr_elf64_ehdr eh;
-    rc = pread_exact((int)fd, &eh, sizeof(eh), 0);
-    if (rc < 0) {
-        sys_close((int)fd);
+    rc = pread_exact(fd, &eh, sizeof(eh), 0);
+    if (rc < 0)
         return -ENOEXEC;
-    }
     if (eh.e_ident[0] != ELFMAG0 || eh.e_ident[1] != ELFMAG1 ||
         eh.e_ident[2] != ELFMAG2 || eh.e_ident[3] != ELFMAG3 ||
         eh.e_ident[4] != ELFCLASS64 || eh.e_ident[5] != ELFDATA2LSB ||
@@ -90,7 +77,6 @@ static int probe_elf_file(const char *host_path, char interp_out[VR_PATH_MAX],
         (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
         eh.e_phentsize != sizeof(vr_elf64_phdr) ||
         eh.e_phnum == 0 || eh.e_phnum > 64) {
-        sys_close((int)fd);
         return -ENOEXEC;
     }
 
@@ -98,15 +84,12 @@ static int probe_elf_file(const char *host_path, char interp_out[VR_PATH_MAX],
     interp_out[0] = '\0';
 
     struct vr_arena *ar = vr_arena_acquire();
-    if (!ar) {
-        sys_close((int)fd);
+    if (!ar)
         return -ENOMEM;
-    }
     vr_elf64_phdr *phs = (vr_elf64_phdr *)ar->buf[0]; /* 64 * 56 = 3584 <= 4096 */
-    rc = pread_exact((int)fd, phs, (size_t)eh.e_phnum * sizeof(vr_elf64_phdr), (off_t)eh.e_phoff);
+    rc = pread_exact(fd, phs, (size_t)eh.e_phnum * sizeof(vr_elf64_phdr), (off_t)eh.e_phoff);
     if (rc < 0) {
         vr_arena_release(ar);
-        sys_close((int)fd);
         return -ENOEXEC;
     }
 
@@ -117,19 +100,16 @@ static int probe_elf_file(const char *host_path, char interp_out[VR_PATH_MAX],
             if (eh.e_type == ET_EXEC &&
                 hits_vroot_image(phs[i].p_vaddr, phs[i].p_vaddr + phs[i].p_memsz)) {
                 vr_arena_release(ar);
-                sys_close((int)fd);
                 return -ENOEXEC;
             }
         } else if (phs[i].p_type == PT_INTERP) {
             if (phs[i].p_filesz < 2 || phs[i].p_filesz >= VR_PATH_MAX) {
                 vr_arena_release(ar);
-                sys_close((int)fd);
                 return -ENOEXEC;
             }
-            rc = pread_exact((int)fd, interp_out, phs[i].p_filesz, (off_t)phs[i].p_offset);
+            rc = pread_exact(fd, interp_out, phs[i].p_filesz, (off_t)phs[i].p_offset);
             if (rc < 0) {
                 vr_arena_release(ar);
-                sys_close((int)fd);
                 return -ENOEXEC;
             }
             interp_out[phs[i].p_filesz - 1] = '\0';
@@ -138,13 +118,15 @@ static int probe_elf_file(const char *host_path, char interp_out[VR_PATH_MAX],
     }
 
     vr_arena_release(ar);
-    sys_close((int)fd);
     return saw_load ? 0 : -ENOEXEC;
 }
 
-/* Check #! shebang; returns 1 if shebang parsed, 0 if not a script, <0 on error */
-static int check_shebang(const char *host_path, char interp[256], char opt_arg[256]) {
-    long fd = sys_openat(AT_FDCWD, host_path, O_RDONLY | O_CLOEXEC, 0);
+/* Open host_path read-only and check #! shebang in a single open (no TOCTOU).
+ * Returns 1 if shebang parsed (fd closed), 0 if not a script (*out_fd populated), <0 on error. */
+static int open_and_check_shebang(const char *open_path, char interp[256],
+                                  char opt_arg[256], int *out_fd) {
+    *out_fd = -1;
+    long fd = sys_openat(AT_FDCWD, open_path, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0)
         return (int)fd;
 
@@ -155,10 +137,12 @@ static int check_shebang(const char *host_path, char interp[256], char opt_arg[2
     }
 
     char line[256];
-    ssize_t n = sys_read((int)fd, line, sizeof(line) - 1);
-    sys_close((int)fd);
-    if (n < 2 || line[0] != '#' || line[1] != '!')
+    ssize_t n = sys_pread64((int)fd, line, sizeof(line) - 1, 0);
+    if (n < 2 || line[0] != '#' || line[1] != '!') {
+        *out_fd = (int)fd;
         return 0;
+    }
+    sys_close((int)fd);
 
     line[n] = '\0';
     char *nl = vr_strchr(line, '\n');
@@ -238,18 +222,22 @@ int vr_prepare_and_exec(int dirfd, const char *guest_path,
     char *canon_interp = (char *)SCRATCH_ALLOC(VR_PATH_MAX);
     char *dummy_interp = (char *)SCRATCH_ALLOC(VR_PATH_MAX);
 
+    char fd_open_path[64];
+    bool use_fd_open_path = false;
     if ((flags & AT_EMPTY_PATH) && guest_path[0] == '\0') {
         if (dirfd < 0) {
             sys_munmap(scratch, scratch_sz);
             return -EBADF;
         }
-        vr_snprintf(host_elf, VR_PATH_MAX, "/proc/self/fd/%d", dirfd);
-        ssize_t rl = sys_readlinkat(AT_FDCWD, host_elf, interp_guest, VR_PATH_MAX - 1);
+        vr_snprintf(fd_open_path, sizeof(fd_open_path), "/proc/self/fd/%d", dirfd);
+        use_fd_open_path = true;
+        ssize_t rl = sys_readlinkat(AT_FDCWD, fd_open_path, interp_guest, VR_PATH_MAX - 1);
         if (rl > 0) {
             interp_guest[rl] = '\0';
             vr_strlcpy(host_elf, interp_guest, VR_PATH_MAX);
             vr_detranslate_path(interp_guest, canon_guest);
         } else {
+            vr_strlcpy(host_elf, fd_open_path, VR_PATH_MAX);
             vr_strlcpy(canon_guest, "/proc/self/exe", VR_PATH_MAX);
         }
     } else {
@@ -285,10 +273,12 @@ int vr_prepare_and_exec(int dirfd, const char *guest_path,
         cur_argv[argc] = NULL;
     }
 
+    int elf_fd = -1;
     const char *orig_script_arg = guest_path;
     for (int depth = 0; depth <= VR_SHEBANG_MAX; depth++) {
         char sb_interp[256], sb_arg[256];
-        int sb = check_shebang(host_elf, sb_interp, sb_arg);
+        const char *open_path = (depth == 0 && use_fd_open_path) ? fd_open_path : host_elf;
+        int sb = open_and_check_shebang(open_path, sb_interp, sb_arg, &elf_fd);
         if (sb < 0) {
             sys_munmap(scratch, scratch_sz);
             return sb;
@@ -335,11 +325,14 @@ int vr_prepare_and_exec(int dirfd, const char *guest_path,
         }
     }
 
-    /* Validate target ELF + PT_INTERP before committing to kernel execve */
+    /* Validate target ELF + PT_INTERP on the already-open FDs before committing
+     * to kernel execve, eliminating path TOCTOU between validation and mapping. */
     bool has_interp = false;
     struct vr_stat elf_st;
-    int rc = probe_elf_file(host_elf, interp_guest, &has_interp, &elf_st);
+    int interp_fd = -1;
+    int rc = probe_elf_fd(elf_fd, interp_guest, &has_interp, &elf_st);
     if (rc < 0) {
+        sys_close(elf_fd);
         sys_munmap(scratch, scratch_sz);
         return rc;
     }
@@ -347,32 +340,51 @@ int vr_prepare_and_exec(int dirfd, const char *guest_path,
         bool dummy_has = false;
         rc = vr_translate_path(AT_FDCWD, interp_guest, VR_RES_FOLLOW, host_interp, canon_interp);
         if (rc < 0) {
+            sys_close(elf_fd);
             sys_munmap(scratch, scratch_sz);
             return rc;
         }
-        rc = probe_elf_file(host_interp, dummy_interp, &dummy_has, NULL);
+        long ifd = sys_openat(AT_FDCWD, host_interp, O_RDONLY | O_CLOEXEC, 0);
+        if (ifd < 0) {
+            sys_close(elf_fd);
+            sys_munmap(scratch, scratch_sz);
+            return (int)ifd;
+        }
+        interp_fd = (int)ifd;
+        rc = probe_elf_fd(interp_fd, dummy_interp, &dummy_has, NULL);
         if (rc < 0) {
+            sys_close(interp_fd);
+            sys_close(elf_fd);
             sys_munmap(scratch, scratch_sz);
             return rc;
         }
     }
 
-    /* Prepare handoff payload in anonymous memfd */
+    /* Prepare handoff payload in anonymous memfd + promote pinned read-only FDs */
     long raw_mfd = VR_SYS2(__NR_memfd_create, "vroot_hd", 0);
     if (raw_mfd < 0) {
+        if (interp_fd >= 0) sys_close(interp_fd);
+        sys_close(elf_fd);
         sys_munmap(scratch, scratch_sz);
         return (int)raw_mfd;
     }
     int handoff_fd = dup_high_fd((int)raw_mfd);
+    elf_fd = dup_high_fd(elf_fd);
+    if (interp_fd >= 0)
+        interp_fd = dup_high_fd(interp_fd);
 
     struct vr_exec_handoff *hd = (struct vr_exec_handoff *)SCRATCH_ALLOC(sizeof(*hd));
     if (!hd) {
+        if (interp_fd >= 0) sys_close(interp_fd);
+        sys_close(elf_fd);
         sys_close(handoff_fd);
         sys_munmap(scratch, scratch_sz);
         return -ENOMEM;
     }
     memset(hd, 0, sizeof(*hd));
     hd->magic = VR_HANDOFF_MAGIC;
+    hd->elf_fd = elf_fd;
+    hd->interp_fd = interp_fd;
     vr_strlcpy(hd->host_elf, host_elf, sizeof(hd->host_elf));
     vr_strlcpy(hd->guest_exe, canon_guest, sizeof(hd->guest_exe));
     hd->cred = vr_get_current_cred();
@@ -396,6 +408,8 @@ int vr_prepare_and_exec(int dirfd, const char *guest_path,
     while (written < sizeof(*hd)) {
         ssize_t w = sys_write(handoff_fd, (const char *)hd + written, sizeof(*hd) - written);
         if (w <= 0) {
+            if (interp_fd >= 0) sys_close(interp_fd);
+            sys_close(elf_fd);
             sys_close(handoff_fd);
             sys_munmap(scratch, scratch_sz);
             return w < 0 ? (int)w : -EIO;
@@ -412,6 +426,8 @@ int vr_prepare_and_exec(int dirfd, const char *guest_path,
     char **final_envp = (char **)SCRATCH_ALLOC((size_t)(envc + 2) * sizeof(char *));
     char *hd_env = (char *)SCRATCH_ALLOC(48);
     if (!final_envp || !hd_env) {
+        if (interp_fd >= 0) sys_close(interp_fd);
+        sys_close(elf_fd);
         sys_close(handoff_fd);
         sys_munmap(scratch, scratch_sz);
         return -E2BIG;
@@ -431,6 +447,8 @@ int vr_prepare_and_exec(int dirfd, const char *guest_path,
      * FD_CLOEXEC, signal/timer/rseq reset, and sets /proc/self/cmdline! */
     long eret = VR_SYS3(__NR_execve, g_cfg.self_exe, cur_argv, final_envp);
 
+    if (interp_fd >= 0) sys_close(interp_fd);
+    sys_close(elf_fd);
     sys_close(handoff_fd);
     sys_munmap(scratch, scratch_sz);
     return (int)eret;
@@ -453,31 +471,26 @@ static int pread_upto_eof(int fd, void *buf, size_t max_len, off_t off) {
     return 0;
 }
 
-/* File-backed PT_LOAD mapper for guest main ELF or PT_INTERP (with automatic
- * anonymous execmem fallback if host SELinux denies file PROT_EXEC). */
-static int map_elf_binary(const char *host_path, uintptr_t pie_hint, struct elf_loaded *out) {
+/* File-backed PT_LOAD mapper operating directly on a pinned read-only FD (with
+ * automatic anonymous execmem fallback if host SELinux denies file PROT_EXEC).
+ * Caller owns and closes fd. */
+static int map_elf_fd(int fd, uintptr_t pie_hint, struct elf_loaded *out) {
     memset(out, 0, sizeof(*out));
-    long fd = sys_openat(AT_FDCWD, host_path, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0)
-        return (int)fd;
+        return -EBADF;
 
     vr_elf64_ehdr eh;
-    int rc = pread_exact((int)fd, &eh, sizeof(eh), 0);
-    if (rc < 0) {
-        sys_close((int)fd);
+    int rc = pread_exact(fd, &eh, sizeof(eh), 0);
+    if (rc < 0)
         return rc;
-    }
 
     struct vr_arena *ar = vr_arena_acquire();
-    if (!ar) {
-        sys_close((int)fd);
+    if (!ar)
         return -ENOMEM;
-    }
     vr_elf64_phdr *phs = (vr_elf64_phdr *)ar->buf[0];
-    rc = pread_exact((int)fd, phs, (size_t)eh.e_phnum * sizeof(vr_elf64_phdr), (off_t)eh.e_phoff);
+    rc = pread_exact(fd, phs, (size_t)eh.e_phnum * sizeof(vr_elf64_phdr), (off_t)eh.e_phoff);
     if (rc < 0) {
         vr_arena_release(ar);
-        sys_close((int)fd);
         return rc;
     }
 
@@ -492,7 +505,7 @@ static int map_elf_binary(const char *host_path, uintptr_t pie_hint, struct elf_
             if (lo < min_vaddr) min_vaddr = lo;
             if (hi > max_vaddr) max_vaddr = hi;
         } else if (phs[i].p_type == PT_INTERP && phs[i].p_filesz >= 2 && phs[i].p_filesz < VR_PATH_MAX) {
-            if (pread_exact((int)fd, out->interp, phs[i].p_filesz, (off_t)phs[i].p_offset) == 0) {
+            if (pread_exact(fd, out->interp, phs[i].p_filesz, (off_t)phs[i].p_offset) == 0) {
                 out->interp[phs[i].p_filesz - 1] = '\0';
                 out->has_interp = true;
             }
@@ -506,7 +519,6 @@ static int map_elf_binary(const char *host_path, uintptr_t pie_hint, struct elf_
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (resv == MAP_FAILED) {
             vr_arena_release(ar);
-            sys_close((int)fd);
             return -ENOMEM;
         }
         load_bias = (uintptr_t)resv - min_vaddr;
@@ -549,7 +561,7 @@ static int map_elf_binary(const char *host_path, uintptr_t pie_hint, struct elf_
             void *m = MAP_FAILED;
             if (!use_anon_exec) {
                 m = sys_mmap((void *)seg_start, filesz_pg, map_prot,
-                             MAP_PRIVATE | MAP_FIXED, (int)fd, file_off);
+                             MAP_PRIVATE | MAP_FIXED, fd, file_off);
                 if (vr_mmap_failed(m) && ((map_prot & PROT_EXEC) != 0) &&
                     ((long)m == -EACCES || (long)m == -EPERM)) {
                     use_anon_exec = true;
@@ -560,12 +572,10 @@ static int map_elf_binary(const char *host_path, uintptr_t pie_hint, struct elf_
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
                 if (vr_mmap_failed(m)) {
                     vr_arena_release(ar);
-                    sys_close((int)fd);
                     return (int)(long)m;
                 }
-                if (pread_upto_eof((int)fd, (void *)seg_start, filesz_pg, file_off) < 0) {
+                if (pread_upto_eof(fd, (void *)seg_start, filesz_pg, file_off) < 0) {
                     vr_arena_release(ar);
-                    sys_close((int)fd);
                     return -EIO;
                 }
                 if (need_bss_pad) {
@@ -577,13 +587,11 @@ static int map_elf_binary(const char *host_path, uintptr_t pie_hint, struct elf_
                 vr_sync_icache((void *)seg_start, filesz_pg);
                 if (sys_mprotect((void *)seg_start, filesz_pg, prot) < 0) {
                     vr_arena_release(ar);
-                    sys_close((int)fd);
                     return -EACCES;
                 }
             } else {
                 if (vr_mmap_failed(m)) {
                     vr_arena_release(ar);
-                    sys_close((int)fd);
                     return -ENOMEM;
                 }
                 if (need_bss_pad) {
@@ -602,14 +610,12 @@ static int map_elf_binary(const char *host_path, uintptr_t pie_hint, struct elf_
                                 prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
             if (vr_mmap_failed(am)) {
                 vr_arena_release(ar);
-                sys_close((int)fd);
                 return -ENOMEM;
             }
         }
     }
 
     vr_arena_release(ar);
-    sys_close((int)fd);
     out->entry      = load_bias + eh.e_entry;
     out->phdr_vaddr = pt_phdr_vaddr ? pt_phdr_vaddr : fallback_phdr;
     out->phent      = eh.e_phentsize;
@@ -628,6 +634,8 @@ void vr_complete_handoff_and_jump(uintptr_t raw_sp, int handoff_fd) {
         sys_exit_group(127);
     }
     sys_close(handoff_fd);
+    int elf_fd    = g_handoff_tmp.elf_fd;
+    int interp_fd = g_handoff_tmp.interp_fd;
 
     /* Extract page size from kernel auxv and scrub __VROOT_HANDOFF_FD= from envp */
     uintptr_t *sp_words = (uintptr_t *)raw_sp;
@@ -678,9 +686,14 @@ void vr_complete_handoff_and_jump(uintptr_t raw_sp, int handoff_fd) {
         sys_exit_group(127);
     }
 
-    /* Map main guest ELF (and PT_INTERP if dynamically linked) */
-    int rc = map_elf_binary(g_proc.host_exe, VR_PIE_MAIN_BASE, &g_main_elf);
+    /* Map main guest ELF (and PT_INTERP if dynamically linked) directly from
+     * pinned read-only FDs opened during validation, then close both before entry. */
+    int rc = map_elf_fd(elf_fd, VR_PIE_MAIN_BASE, &g_main_elf);
+    if (elf_fd >= 0)
+        sys_close(elf_fd);
     if (rc < 0) {
+        if (interp_fd >= 0)
+            sys_close(interp_fd);
         vr_dprintf(2, "vroot: failed to map %s (%d)\n", g_proc.guest_exe, rc);
         sys_exit_group(127);
     }
@@ -689,24 +702,17 @@ void vr_complete_handoff_and_jump(uintptr_t raw_sp, int handoff_fd) {
     uintptr_t at_base = 0;
 
     if (g_main_elf.has_interp) {
-        struct vr_arena *ar = vr_arena_acquire();
-        if (!ar)
-            sys_exit_group(127);
-        char *host_interp  = ar->buf[0];
-        char *canon_interp = ar->buf[1];
-        if (vr_translate_path(AT_FDCWD, g_main_elf.interp, VR_RES_FOLLOW, host_interp, canon_interp) < 0) {
-            vr_dprintf(2, "vroot: missing interpreter %s\n", g_main_elf.interp);
-            vr_arena_release(ar);
-            sys_exit_group(127);
-        }
-        if (map_elf_binary(host_interp, VR_PIE_INTERP_BASE, &g_interp_elf) < 0) {
+        if (interp_fd < 0 || map_elf_fd(interp_fd, VR_PIE_INTERP_BASE, &g_interp_elf) < 0) {
+            if (interp_fd >= 0)
+                sys_close(interp_fd);
             vr_dprintf(2, "vroot: failed to map interpreter %s\n", g_main_elf.interp);
-            vr_arena_release(ar);
             sys_exit_group(127);
         }
-        vr_arena_release(ar);
+        sys_close(interp_fd);
         entry   = g_interp_elf.entry;
         at_base = g_interp_elf.load_base;
+    } else if (interp_fd >= 0) {
+        sys_close(interp_fd);
     }
 
     /* Patch auxv in place on stack */

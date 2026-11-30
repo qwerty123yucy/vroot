@@ -57,6 +57,8 @@ struct vr_config {
 /* Handoff payload written to anonymous memfd before real kernel execve(self_exe) */
 struct vr_exec_handoff {
     uint64_t         magic;
+    int              elf_fd;
+    int              interp_fd;
     char             host_elf[VR_PATH_MAX];
     char             guest_exe[VR_PATH_MAX];
     struct vr_cred   cred;

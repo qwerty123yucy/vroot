@@ -334,7 +334,34 @@ static void test_long_unix_socket(void) {
     close(cli);
     close(srv);
     unlink(spath);
-    printf("  [PASS] Suite 4: Long AF_UNIX sun_path (>108B host) & SO_PEERCRED\n");
+
+    /* Short-buffer regression on a normal (non-long) AF_UNIX path whose host path
+     * (<rootfs>/tmp/...) exceeds the caller's small buffer before detranslation */
+    const char *npath = "/tmp/normal_short_buf.sock";
+    unlink(npath);
+    int nsrv = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(nsrv >= 0, "normal AF_UNIX socket");
+    struct sockaddr_un nsa = { .sun_family = AF_UNIX };
+    strncpy(nsa.sun_path, npath, sizeof(nsa.sun_path) - 1);
+    CHECK(bind(nsrv, (struct sockaddr *)&nsa, sizeof(nsa)) == 0, "normal AF_UNIX bind");
+    memset(short_box.buf, 0, sizeof(short_box.buf));
+    memset(short_box.canary, 0xA5, sizeof(short_box.canary));
+    short_len = 12;
+    CHECK(getsockname(nsrv, (struct sockaddr *)short_box.buf, &short_len) == 0,
+          "normal short getsockname failed");
+    CHECK(short_len == (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(npath) + 1),
+          "normal short getsockname full length mismatch: got %u", short_len);
+    for (size_t i = 12; i < sizeof(short_box.buf); i++)
+        CHECK(short_box.buf[i] == 0, "normal short getsockname wrote past orig_cap at %zu!", i);
+    for (size_t i = 0; i < sizeof(short_box.canary); i++)
+        CHECK(short_box.canary[i] == 0xA5, "normal short getsockname overflowed canary at +%zu!", i);
+    CHECK(memcmp(short_box.buf + offsetof(struct sockaddr_un, sun_path), npath,
+                 12 - offsetof(struct sockaddr_un, sun_path)) == 0,
+          "normal short getsockname truncated prefix mismatch");
+    close(nsrv);
+    unlink(npath);
+
+    printf("  [PASS] Suite 4: Long AF_UNIX sun_path (>108B host), short-buffer bounds & SO_PEERCRED\n");
 }
 
 /* 5. 12-Thread Concurrent SIGSYS Trap + SIMD/GPR Canary + Code-Integrity Audit */
@@ -650,7 +677,50 @@ static void test_multithread_exec_and_spawn(void) {
               "posix_spawn status");
     }
 
-    printf("  [PASS] Suite 7: Multithreaded non-leader execve (de_thread), FD_CLOEXEC & posix_spawn\n");
+    /* FD-pinned execveat(AT_EMPTY_PATH) on an unlinked ELF + zero handoff/elf/interp FD leak */
+    {
+        const char *copy_path = "/tmp/unlinked_exec_sh";
+        unlink(copy_path);
+        int sfd = open("/bin/sh", O_RDONLY);
+        CHECK(sfd >= 0, "open /bin/sh");
+        int dfd = open(copy_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        CHECK(dfd >= 0, "create %s", copy_path);
+        char cbuf[8192];
+        ssize_t n;
+        while ((n = read(sfd, cbuf, sizeof(cbuf))) > 0) {
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(dfd, cbuf + off, (size_t)(n - off));
+                CHECK(w > 0, "write %s", copy_path);
+                off += w;
+            }
+        }
+        CHECK(n == 0, "read /bin/sh");
+        close(sfd);
+        close(dfd);
+
+        int efd = open(copy_path, O_RDONLY | O_CLOEXEC);
+        CHECK(efd >= 0, "open %s", copy_path);
+        CHECK(unlink(copy_path) == 0, "unlink %s", copy_path);
+
+        pid_t upid = fork();
+        CHECK(upid >= 0, "fork unlinked exec");
+        if (upid == 0) {
+            char *uargv[] = {
+                "unlinked_sh", "-c",
+                "for f in /proc/self/fd/*; do b=${f##*/}; [ \"$b\" -ge 10 ] && exit 77; done; exit 55",
+                NULL
+            };
+            syscall(__NR_execveat, efd, "", uargv, environ, AT_EMPTY_PATH);
+            _exit(96);
+        }
+        close(efd);
+        int ust = 0;
+        CHECK(waitpid(upid, &ust, 0) == upid && WIFEXITED(ust) && WEXITSTATUS(ust) == 55,
+              "unlinked execveat/fd-leak exit=%d", WIFEXITED(ust) ? WEXITSTATUS(ust) : -1);
+    }
+
+    printf("  [PASS] Suite 7: Multithreaded execve, FD_CLOEXEC, posix_spawn & FD-pinned unlinked execveat\n");
 }
 
 int main(void) {
