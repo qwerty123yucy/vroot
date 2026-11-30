@@ -154,7 +154,7 @@ long vr_netlink_socket(int domain, int type, int protocol) {
     }
 
     int dead_peers[16], ndead = 0;
-    vr_spin_lock(&g_nl_lock);
+    vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_nl_lock);
     reap_stale_slots_locked(dead_peers, &ndead);
     int placed = 0;
     for (int i = 0; i < 16; i++) {
@@ -167,7 +167,7 @@ long vr_netlink_socket(int domain, int type, int protocol) {
             break;
         }
     }
-    vr_spin_unlock(&g_nl_lock);
+    vr_spin_unlock_irqrestore(&g_nl_lock, saved_mask);
 
     for (int i = 0; i < ndead; i++)
         sys_close(dead_peers[i]);
@@ -198,7 +198,7 @@ static int find_verified_peer_fd(int fd) {
     int peer = -1;
     int stale_peer = -1;
 
-    vr_spin_lock(&g_nl_lock);
+    vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_nl_lock);
     for (int i = 0; i < 16; i++) {
         if (g_nl_slots[i].guest_fd == fd) {
             if (fstat_ok &&
@@ -215,7 +215,7 @@ static int find_verified_peer_fd(int fd) {
             break;
         }
     }
-    vr_spin_unlock(&g_nl_lock);
+    vr_spin_unlock_irqrestore(&g_nl_lock, saved_mask);
 
     if (stale_peer >= 0)
         sys_close(stale_peer);

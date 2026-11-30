@@ -70,12 +70,12 @@ struct vr_cred vr_get_current_cred(void) {
 static void set_current_cred(const struct vr_cred *nc) {
     if (vr_in_vfork_child()) {
         pid_t pid = sys_getpid();
-        vr_spin_lock(&g_proc.cred_lock);
+        vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_proc.cred_lock);
         int free_idx = 0;
         for (int i = 0; i < 16; i++) {
             if (g_vf_creds[i].pid == pid) {
                 g_vf_creds[i].cred = *nc;
-                vr_spin_unlock(&g_proc.cred_lock);
+                vr_spin_unlock_irqrestore(&g_proc.cred_lock, saved_mask);
                 return;
             }
             if (g_vf_creds[i].pid == 0 || VR_SYS2(__NR_kill, g_vf_creds[i].pid, 0) == -ESRCH)
@@ -84,16 +84,16 @@ static void set_current_cred(const struct vr_cred *nc) {
         g_vf_creds[free_idx].cred = *nc;
         __atomic_store_n(&g_vf_creds[free_idx].pid, pid, __ATOMIC_RELEASE);
         __atomic_store_n(&g_proc.has_vf_cred, 1u, __ATOMIC_RELEASE);
-        vr_spin_unlock(&g_proc.cred_lock);
+        vr_spin_unlock_irqrestore(&g_proc.cred_lock, saved_mask);
         return;
     }
 
-    vr_spin_lock(&g_proc.cred_lock);
+    vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_proc.cred_lock);
     uint32_t s = g_proc.cred_seq;
     __atomic_store_n(&g_proc.cred_seq, s + 1u, __ATOMIC_RELEASE);
     g_proc.cred = *nc;
     __atomic_store_n(&g_proc.cred_seq, s + 2u, __ATOMIC_RELEASE);
-    vr_spin_unlock(&g_proc.cred_lock);
+    vr_spin_unlock_irqrestore(&g_proc.cred_lock, saved_mask);
 }
 
 static void spoof_stat_ids(struct vr_stat *st) {
@@ -193,6 +193,21 @@ static long handle_openat(int dfd, const char *gpath, int flags, mode_t mode) {
         return proc_fd;
     }
 
+    if (!(flags & O_PATH) && vr_guest_is_readonly(guest_canon)) {
+        bool want_write = ((flags & O_ACCMODE) != O_RDONLY) ||
+                          ((flags & O_TRUNC) != 0) ||
+                          ((flags & O_TMPFILE) == O_TMPFILE);
+        if (!want_write && (flags & O_CREAT)) {
+            struct vr_stat est;
+            if (sys_newfstatat(AT_FDCWD, host_path, &est, AT_SYMLINK_NOFOLLOW) < 0)
+                want_write = true;
+        }
+        if (want_write) {
+            vr_arena_release(ar);
+            return -EROFS;
+        }
+    }
+
     /* Release arena BEFORE blocking openat (e.g. FIFO open interrupted by siglongjmp)
      * whenever host_path fits in a compact 128-byte stack buffer. */
     struct open_ctx octx = { flags, mode };
@@ -210,35 +225,27 @@ static long handle_openat(int dfd, const char *gpath, int flags, mode_t mode) {
 }
 
 static long handle_openat2(int dfd, const char *gpath, const struct vr_open_how *how, size_t sz) {
-    if (!how || sz < sizeof(struct vr_open_how))
+    if (!how || sz < sizeof(struct vr_open_how) || sz > 4096)
         return -EINVAL;
+    if (sz > sizeof(struct vr_open_how)) {
+        const uint8_t *tail = (const uint8_t *)how + sizeof(struct vr_open_how);
+        for (size_t i = 0; i < sz - sizeof(struct vr_open_how); i++) {
+            if (tail[i] != 0)
+                return -E2BIG;
+        }
+    }
     if (how->resolve & ~(uint64_t)(RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS |
                                    RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH |
                                    RESOLVE_IN_ROOT | RESOLVE_CACHED))
         return -EINVAL;
-
-    if (how->resolve & RESOLVE_NO_SYMLINKS) {
-        struct vr_arena *ar = vr_arena_acquire();
-        if (!ar)
-            return -ENOMEM;
-        char *host_path   = ar->buf[0];
-        char *guest_canon = ar->buf[1];
-        char *lt          = ar->buf[2];
-        int rc = vr_translate_path(dfd, gpath, VR_RES_NOFOLLOW, host_path, guest_canon);
-        if (rc < 0) {
-            vr_arena_release(ar);
-            return rc;
-        }
-        ssize_t rl = sys_readlinkat(AT_FDCWD, host_path, lt, VR_PATH_MAX - 1);
-        if (rl >= 0) {
-            lt[rl] = '\0';
-            if (!vr_is_l2s_target(lt)) {
-                vr_arena_release(ar);
-                return -ELOOP;
-            }
-        }
-        vr_arena_release(ar);
-    }
+    bool needs_mode = ((how->flags & O_CREAT) != 0) ||
+                      ((how->flags & O_TMPFILE) == O_TMPFILE);
+    if ((!needs_mode && how->mode != 0) || (needs_mode && (how->mode & ~07777ULL) != 0))
+        return -EINVAL;
+    /* Never silently drop RESOLVE_* confinement flags; return -ENOSYS so callers
+     * fall back explicitly instead of assuming confinement took effect. */
+    if (how->resolve != 0)
+        return -ENOSYS;
     return handle_openat(dfd, gpath, (int)how->flags, (mode_t)how->mode);
 }
 
@@ -410,7 +417,7 @@ static struct long_unix_slot g_long_unix[16];
 static vr_spinlock_t         g_long_unix_lock;
 
 static void record_long_unix_fd(int fd, const char *gpath) {
-    vr_spin_lock(&g_long_unix_lock);
+    vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_long_unix_lock);
     int slot = 0;
     for (int i = 0; i < 16; i++) {
         if (g_long_unix[i].fd == fd || g_long_unix[i].fd <= 0) {
@@ -420,7 +427,7 @@ static void record_long_unix_fd(int fd, const char *gpath) {
     }
     g_long_unix[slot].fd = fd;
     vr_strlcpy(g_long_unix[slot].guest_path, gpath, sizeof(g_long_unix[slot].guest_path));
-    vr_spin_unlock(&g_long_unix_lock);
+    vr_spin_unlock_irqrestore(&g_long_unix_lock, saved_mask);
 }
 
 /* Unified AF_UNIX sun_path translator for bind, connect, and sendto
@@ -452,14 +459,19 @@ static long handle_unix_sockaddr_call(long nr, int sockfd, const void *addr, soc
     struct vr_arena *ar = vr_arena_acquire();
     if (!ar)
         return -ENOMEM;
-    char *host_path = ar->buf[0];
-    char *parent    = ar->buf[1];
+    char *host_path   = ar->buf[0];
+    char *parent      = ar->buf[1];
+    char *guest_canon = ar->buf[2];
 
     enum vr_resolve_mode rmode = (nr == __NR_bind) ? VR_RES_CREATE : VR_RES_FOLLOW;
-    int rc = vr_translate_path(AT_FDCWD, gpath, rmode, host_path, NULL);
+    int rc = vr_translate_path(AT_FDCWD, gpath, rmode, host_path, guest_canon);
     if (rc < 0) {
         vr_arena_release(ar);
         return rc;
+    }
+    if (nr == __NR_bind && vr_guest_is_readonly(guest_canon)) {
+        vr_arena_release(ar);
+        return -EROFS;
     }
 
     struct vr_sockaddr_un un_out;
@@ -514,35 +526,63 @@ static long handle_unix_sockaddr_call(long nr, int sockfd, const void *addr, soc
     return ret;
 }
 
-static void detranslate_returned_sockaddr(int sockfd, void *addr, socklen_t *addrlen_ptr) {
-    if (!addr || !addrlen_ptr || *addrlen_ptr <= offsetof(struct vr_sockaddr_un, sun_path))
+static void write_unix_sockaddr_bounded(struct vr_sockaddr_un *un,
+                                        socklen_t *addrlen_ptr,
+                                        socklen_t orig_cap,
+                                        const char *guest_path) {
+    const socklen_t sun_off = (socklen_t)offsetof(struct vr_sockaddr_un, sun_path);
+    size_t glen = vr_strlen(guest_path);
+    if (glen >= sizeof(un->sun_path))
+        glen = sizeof(un->sun_path) - 1;
+    socklen_t full_len = (socklen_t)(sun_off + glen + 1);
+    if (orig_cap > sun_off) {
+        size_t avail = (size_t)(orig_cap - sun_off);
+        if (avail > sizeof(un->sun_path))
+            avail = sizeof(un->sun_path);
+        size_t copy_n = (glen + 1 <= avail) ? (glen + 1) : avail;
+        memcpy(un->sun_path, guest_path, copy_n);
+    }
+    *addrlen_ptr = full_len;
+}
+
+static void detranslate_returned_sockaddr(int sockfd, void *addr,
+                                          socklen_t *addrlen_ptr,
+                                          socklen_t orig_cap) {
+    const socklen_t sun_off = (socklen_t)offsetof(struct vr_sockaddr_un, sun_path);
+    if (!addr || !addrlen_ptr || *addrlen_ptr <= sun_off || orig_cap <= sun_off)
         return;
     struct vr_sockaddr_un *un = (struct vr_sockaddr_un *)addr;
     if (un->sun_family != AF_UNIX || un->sun_path[0] != '/')
         return;
-    size_t max_p = *addrlen_ptr - offsetof(struct vr_sockaddr_un, sun_path);
+    socklen_t copied_len = (*addrlen_ptr < orig_cap) ? *addrlen_ptr : orig_cap;
+    size_t max_p = (size_t)(copied_len - sun_off);
     char hpath[128];
     size_t n = vr_strnlen(un->sun_path, max_p < 108 ? max_p : 108);
     memcpy(hpath, un->sun_path, n);
     hpath[n] = '\0';
 
-    if (vr_strncmp(hpath, "/proc/self/fd/", 14) == 0) {
-        vr_spin_lock(&g_long_unix_lock);
+    if (vr_strncmp(hpath, "/proc/self/fd/", 14) == 0 ||
+        (n < 14 && vr_strncmp(hpath, "/proc/self/fd/", n) == 0)) {
+        char saved_gpath[108];
+        bool matched = false;
+        vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_long_unix_lock);
         for (int i = 0; i < 16; i++) {
             if (g_long_unix[i].fd > 0) {
                 const char *hleaf = vr_strrchr(hpath, '/');
                 const char *gleaf = vr_strrchr(g_long_unix[i].guest_path, '/');
                 if (g_long_unix[i].fd == sockfd ||
-                    (hleaf && gleaf && vr_strcmp(hleaf, gleaf) == 0)) {
-                    size_t gl = vr_strlen(g_long_unix[i].guest_path);
-                    memcpy(un->sun_path, g_long_unix[i].guest_path, gl + 1);
-                    *addrlen_ptr = (socklen_t)(offsetof(struct vr_sockaddr_un, sun_path) + gl + 1);
-                    vr_spin_unlock(&g_long_unix_lock);
-                    return;
+                    (n >= 14 && hleaf && gleaf && vr_strcmp(hleaf, gleaf) == 0)) {
+                    vr_strlcpy(saved_gpath, g_long_unix[i].guest_path, sizeof(saved_gpath));
+                    matched = true;
+                    break;
                 }
             }
         }
-        vr_spin_unlock(&g_long_unix_lock);
+        vr_spin_unlock_irqrestore(&g_long_unix_lock, saved_mask);
+        if (matched) {
+            write_unix_sockaddr_bounded(un, addrlen_ptr, orig_cap, saved_gpath);
+            return;
+        }
     }
 
     struct vr_arena *ar = vr_arena_acquire();
@@ -551,10 +591,8 @@ static void detranslate_returned_sockaddr(int sockfd, void *addr, socklen_t *add
     char *gpath = ar->buf[0];
     vr_detranslate_path(hpath, gpath);
     size_t glen = vr_strlen(gpath);
-    if (glen < sizeof(un->sun_path)) {
-        memcpy(un->sun_path, gpath, glen + 1);
-        *addrlen_ptr = (socklen_t)(offsetof(struct vr_sockaddr_un, sun_path) + glen + 1);
-    }
+    if (glen < sizeof(un->sun_path))
+        write_unix_sockaddr_bounded(un, addrlen_ptr, orig_cap, gpath);
     vr_arena_release(ar);
 }
 
@@ -747,9 +785,10 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
         return -ENOMEM;
 
     char *host1  = ar->buf[0];
-    char *host2  = ar->buf[1];
-    char *gcanon = ar->buf[2];
-    char *aux    = ar->buf[3];
+    char *host2   = ar->buf[1];
+    char *gcanon  = ar->buf[2];
+    char *aux     = ar->buf[3];
+    char *gcanon2 = ar->buf[4];
     long ret = -ENOSYS;
     int rc;
 
@@ -768,6 +807,8 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
         long r = (nr == __NR_faccessat2)
             ? VR_SYS4(__NR_faccessat2, AT_FDCWD, host1, a2, flags & ~AT_EACCESS)
             : VR_SYS3(__NR_faccessat, AT_FDCWD, host1, a2);
+        if (r == 0 && (a2 & W_OK) && vr_guest_is_readonly(gcanon))
+            OUT(-EROFS);
         if (r < 0) {
             struct vr_stat pst;
             if ((r == -EACCES || r == -ENOENT) && vr_proc_stat_intercept(gcanon, &pst))
@@ -803,13 +844,15 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
     }
 
     case __NR_mkdirat:
-        rc = vr_translate_path((int)a0, (const char *)a1, VR_RES_CREATE, host1, NULL);
+        rc = vr_translate_path((int)a0, (const char *)a1, VR_RES_CREATE, host1, gcanon);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon)) OUT(-EROFS);
         OUT(VR_SYS3(__NR_mkdirat, AT_FDCWD, host1, a2));
 
     case __NR_mknodat: {
-        rc = vr_translate_path((int)a0, (const char *)a1, VR_RES_CREATE, host1, NULL);
+        rc = vr_translate_path((int)a0, (const char *)a1, VR_RES_CREATE, host1, gcanon);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon)) OUT(-EROFS);
         long r = VR_SYS4(__NR_mknodat, AT_FDCWD, host1, a2, a3);
         if ((r == -EPERM || r == -EACCES) && g_cfg.id_mode != VR_ID_NONE &&
             (S_ISCHR((mode_t)a2) || S_ISBLK((mode_t)a2))) {
@@ -828,8 +871,9 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
     }
 
     case __NR_unlinkat: {
-        rc = vr_translate_path((int)a0, (const char *)a1, VR_RES_NOFOLLOW, host1, NULL);
+        rc = vr_translate_path((int)a0, (const char *)a1, VR_RES_NOFOLLOW, host1, gcanon);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon)) OUT(-EROFS);
         bool is_dir = ((int)a2 & AT_REMOVEDIR) != 0;
         aux[0] = '\0';
         if (!is_dir)
@@ -848,17 +892,19 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
 
     case __NR_symlinkat:
         if (!a0 || !a2) OUT(-EFAULT);
-        rc = vr_translate_path((int)a1, (const char *)a2, VR_RES_CREATE, host2, NULL);
+        rc = vr_translate_path((int)a1, (const char *)a2, VR_RES_CREATE, host2, gcanon2);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon2)) OUT(-EROFS);
         vr_dircache_invalidate_all();
         OUT(VR_SYS3(__NR_symlinkat, a0, AT_FDCWD, host2));
 
     case __NR_linkat: {
         enum vr_resolve_mode omode = ((int)a4 & AT_SYMLINK_FOLLOW) ? VR_RES_FOLLOW : VR_RES_NOFOLLOW;
-        rc = vr_translate_path((int)a0, (const char *)a1, omode, host1, NULL);
+        rc = vr_translate_path((int)a0, (const char *)a1, omode, host1, gcanon);
         if (rc < 0) OUT(rc);
-        rc = vr_translate_path((int)a2, (const char *)a3, VR_RES_CREATE, host2, NULL);
+        rc = vr_translate_path((int)a2, (const char *)a3, VR_RES_CREATE, host2, gcanon2);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon) || vr_guest_is_readonly(gcanon2)) OUT(-EROFS);
 
         if (g_cfg.enable_l2s) {
             ssize_t rl = sys_readlinkat(AT_FDCWD, host1, aux, VR_PATH_MAX - 1);
@@ -879,10 +925,11 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
     case __NR_renameat:
     case __NR_renameat2: {
         unsigned int rflags = (nr == __NR_renameat2) ? (unsigned int)a4 : 0;
-        rc = vr_translate_path((int)a0, (const char *)a1, VR_RES_NOFOLLOW, host1, NULL);
+        rc = vr_translate_path((int)a0, (const char *)a1, VR_RES_NOFOLLOW, host1, gcanon);
         if (rc < 0) OUT(rc);
-        rc = vr_translate_path((int)a2, (const char *)a3, VR_RES_NOFOLLOW, host2, NULL);
+        rc = vr_translate_path((int)a2, (const char *)a3, VR_RES_NOFOLLOW, host2, gcanon2);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon) || vr_guest_is_readonly(gcanon2)) OUT(-EROFS);
 
         aux[0] = '\0';
         if (!(rflags & (RENAME_NOREPLACE | RENAME_EXCHANGE)) && vr_strcmp(host1, host2) != 0)
@@ -904,8 +951,9 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
         if ((flags & AT_EMPTY_PATH) && a1 && ((const char *)a1)[0] == '\0')
             OUT(dispatch_cred_syscall(__NR_fchown, a0, a2, a3));
         enum vr_resolve_mode rmode = (flags & AT_SYMLINK_NOFOLLOW) ? VR_RES_NOFOLLOW : VR_RES_FOLLOW;
-        rc = vr_translate_path((int)a0, (const char *)a1, rmode, host1, NULL);
+        rc = vr_translate_path((int)a0, (const char *)a1, rmode, host1, gcanon);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon)) OUT(-EROFS);
         struct vr_stat st;
         long sr = sys_newfstatat(AT_FDCWD, host1, &st, AT_SYMLINK_NOFOLLOW);
         if (sr < 0) OUT(sr);
@@ -922,8 +970,9 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
     case __NR_fchmodat2: {
         int flags = (nr == __NR_fchmodat2) ? (int)a3 : 0;
         enum vr_resolve_mode rmode = (flags & AT_SYMLINK_NOFOLLOW) ? VR_RES_NOFOLLOW : VR_RES_FOLLOW;
-        rc = vr_translate_path((int)a0, (const char *)a1, rmode, host1, NULL);
+        rc = vr_translate_path((int)a0, (const char *)a1, rmode, host1, gcanon);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon)) OUT(-EROFS);
         if (flags & AT_SYMLINK_NOFOLLOW) {
             ssize_t rl = sys_readlinkat(AT_FDCWD, host1, aux, VR_PATH_MAX - 1);
             if (rl >= 0) {
@@ -950,8 +999,9 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
         if (!a1 || ((flags & AT_EMPTY_PATH) && ((const char *)a1)[0] == '\0'))
             OUT(VR_SYS4(__NR_utimensat, a0, a1, a2, a3));
         enum vr_resolve_mode rmode = (flags & AT_SYMLINK_NOFOLLOW) ? VR_RES_NOFOLLOW : VR_RES_FOLLOW;
-        rc = vr_translate_path((int)a0, (const char *)a1, rmode, host1, NULL);
+        rc = vr_translate_path((int)a0, (const char *)a1, rmode, host1, gcanon);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon)) OUT(-EROFS);
         if (flags & AT_SYMLINK_NOFOLLOW) {
             ssize_t rl = sys_readlinkat(AT_FDCWD, host1, aux, VR_PATH_MAX - 1);
             if (rl > 0) {
@@ -968,8 +1018,9 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
     }
 
     case __NR_truncate:
-        rc = vr_translate_path(AT_FDCWD, (const char *)a0, VR_RES_FOLLOW, host1, NULL);
+        rc = vr_translate_path(AT_FDCWD, (const char *)a0, VR_RES_FOLLOW, host1, gcanon);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon)) OUT(-EROFS);
         OUT(VR_SYS2(__NR_truncate, host1, a1));
 
     case __NR_statfs: {
@@ -1000,8 +1051,9 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
     case __NR_setxattr:
     case __NR_lsetxattr: {
         enum vr_resolve_mode rm = (nr == __NR_lsetxattr) ? VR_RES_NOFOLLOW : VR_RES_FOLLOW;
-        rc = vr_translate_path(AT_FDCWD, (const char *)a0, rm, host1, NULL);
+        rc = vr_translate_path(AT_FDCWD, (const char *)a0, rm, host1, gcanon);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon)) OUT(-EROFS);
         long r = VR_SYS5(__NR_lsetxattr, host1, a1, a2, a3, a4);
         if ((r == -EPERM || r == -EOPNOTSUPP) && g_cfg.id_mode != VR_ID_NONE &&
             a1 && vr_strncmp((const char *)a1, "security.", 9) == 0)
@@ -1025,8 +1077,9 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
     case __NR_removexattr:
     case __NR_lremovexattr: {
         enum vr_resolve_mode rm = (nr == __NR_lremovexattr) ? VR_RES_NOFOLLOW : VR_RES_FOLLOW;
-        rc = vr_translate_path(AT_FDCWD, (const char *)a0, rm, host1, NULL);
+        rc = vr_translate_path(AT_FDCWD, (const char *)a0, rm, host1, gcanon);
         if (rc < 0) OUT(rc);
+        if (vr_guest_is_readonly(gcanon)) OUT(-EROFS);
         OUT(VR_SYS2(__NR_lremovexattr, host1, a1));
     }
 
@@ -1251,9 +1304,10 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
             return vr_netlink_getsockname((int)a0, (void *)a1, (socklen_t *)a2);
         /* fall through */
     case __NR_getpeername: {
+        socklen_t orig_cap = (a1 && a2) ? *(const socklen_t *)a2 : 0;
         long r = VR_SYS3(nr, a0, a1, a2);
         if (r >= 0 && a1 && a2)
-            detranslate_returned_sockaddr((int)a0, (void *)a1, (socklen_t *)a2);
+            detranslate_returned_sockaddr((int)a0, (void *)a1, (socklen_t *)a2, orig_cap);
         return r;
     }
 
@@ -1261,20 +1315,22 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
     case __NR_accept4: {
         /* Android Zygote seccomp blocks legacy __NR_accept (202) with -ENOSYS;
          * translate __NR_accept to __NR_accept4 (242) with flags=0. */
+        socklen_t orig_cap = (a1 && a2) ? *(const socklen_t *)a2 : 0;
         long flags = (nr == __NR_accept) ? 0 : a3;
         long r = VR_SYS4(__NR_accept4, a0, a1, a2, flags);
         if (r >= 0 && a1 && a2)
-            detranslate_returned_sockaddr((int)a0, (void *)a1, (socklen_t *)a2);
+            detranslate_returned_sockaddr((int)a0, (void *)a1, (socklen_t *)a2, orig_cap);
         return r;
     }
 
     case __NR_recvfrom: {
+        socklen_t orig_cap = (a4 && a5) ? *(const socklen_t *)a5 : 0;
         long r = VR_SYS6(__NR_recvfrom, a0, a1, a2, a3, a4, a5);
         if (r >= 0 && a4 && a5) {
             if (vr_netlink_is_fake((int)a0))
                 vr_netlink_fix_recvfrom((int)a0, (void *)a4, (socklen_t *)a5);
             else
-                detranslate_returned_sockaddr((int)a0, (void *)a4, (socklen_t *)a5);
+                detranslate_returned_sockaddr((int)a0, (void *)a4, (socklen_t *)a5, orig_cap);
         }
         return r;
     }
@@ -1290,7 +1346,7 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
                     vr_netlink_fix_recvfrom((int)a0, m->msg_name, &cap);
                     m->msg_namelen = cap;
                 } else if (m->msg_namelen > 0) {
-                    detranslate_returned_sockaddr((int)a0, m->msg_name, &m->msg_namelen);
+                    detranslate_returned_sockaddr((int)a0, m->msg_name, &m->msg_namelen, orig_namelen);
                 }
             }
         }
@@ -1326,13 +1382,13 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
             clean_act.mask.sig[0] &= ~(1ULL << (SIGSYS - 1));
             return VR_SYS4(__NR_rt_sigaction, sig, &clean_act, oact, sz);
         }
-        vr_spin_lock(&g_proc.sig_lock);
+        vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_proc.sig_lock);
         struct vr_ksigaction prev_sa = g_proc.guest_sigsys;
         if (act)
             g_proc.guest_sigsys = *act;
         if (oact)
             *oact = prev_sa;
-        vr_spin_unlock(&g_proc.sig_lock);
+        vr_spin_unlock_irqrestore(&g_proc.sig_lock, saved_mask);
         return 0;
     }
 

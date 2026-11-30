@@ -232,6 +232,22 @@ int vr_detranslate_path(const char *host_path, char out_guest[VR_PATH_MAX]) {
     return 0;
 }
 
+bool vr_guest_is_readonly(const char *guest_canon) {
+    if (!guest_canon || guest_canon[0] != '/')
+        return false;
+    size_t glen = vr_strlen(guest_canon);
+    for (uint16_t i = 0; i < g_cfg.nbinds; i++) {
+        const struct vr_bind *b = &g_cfg.binds[i];
+        if (b->guest_len == 1)
+            return b->readonly;
+        if (glen >= b->guest_len &&
+            memcmp(guest_canon, b->guest, b->guest_len) == 0 &&
+            (guest_canon[b->guest_len] == '\0' || guest_canon[b->guest_len] == '/'))
+            return b->readonly;
+    }
+    return false;
+}
+
 bool vr_host_is_under_shm_or_tmp(const char *host_path) {
     size_t slen = vr_strlen(g_cfg.shm_host);
     if (slen > 1 && vr_strncmp(host_path, g_cfg.shm_host, slen) == 0 &&

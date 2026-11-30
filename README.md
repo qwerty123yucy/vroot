@@ -28,7 +28,7 @@ On Custom Termux (`targetSdk=28`), binaries execute directly from app data direc
    - ~50 path, process, socket, and virtual-credential syscalls dispatch in `O(log N)` to the in-process `SECCOMP_RET_TRAP` (`SIGSYS`) handler.
 
 2. **Native Kernel `execve` with Anonymous `memfd` Handoff ([elf.c](src/elf.c))**  
-   On `execve`/`execveat`, `vr_prepare_and_exec` performs guest path translation, `#!` shebang expansion, and ELF64 / `PT_INTERP` header validation without mutating any shared memory (safe inside `vfork` / `CLONE_VM` children). Once validated, it writes configuration and virtual credentials to an anonymous `memfd` and invokes native kernel `execve` on `vroot` itself. Multi-threaded `de_thread`, `CLONE_VFORK` parent wakeup, `FD_CLOEXEC`, signal disposition reset, and `/proc/<pid>/cmdline` are handled natively by Linux, after which `vroot` maps the guest `ET_EXEC` / `ET_DYN` segments and patches stack `auxv`.
+   On `execve`/`execveat`, `vr_prepare_and_exec` performs guest path translation, `#!` shebang expansion, and ELF64 / `PT_INTERP` header validation without mutating guest stack/heap memory or virtual credentials (safe inside `vfork` / `CLONE_VM` children). Once validated, it writes configuration and virtual credentials to an anonymous `memfd` and invokes native kernel `execve` on `vroot` itself. Multi-threaded `de_thread`, `CLONE_VFORK` parent wakeup, `FD_CLOEXEC`, signal disposition reset, and `/proc/<pid>/cmdline` are handled natively by Linux, after which `vroot` maps the guest `ET_EXEC` / `ET_DYN` segments and patches stack `auxv`.
 
 3. **Zero Code Modification & Why `.text` Hot-Patching Is Deferred**  
    By default, guest executables and shared libraries remain clean read-only file mappings (`Private_Dirty = 0`).  
@@ -76,6 +76,7 @@ make test       # Verify binary invariants (plus full torture & benchmark suite 
 2. **Not a security sandbox**: Like `proot`, `vroot` provides filesystem relocation and fake-root compatibility inside a shared address space; do not use it to isolate untrusted hostile binaries.
 3. **`-0` vs. `--strict-id0`**: `-0` lets `fstat(fd)` run directly in the kernel; use `--strict-id0` when running `dpkg`/`apt` tools that check `st_uid == 0` on open descriptors.
 4. **Do not nest inside `proot`**: Run `vroot` directly from native Termux or standalone [vroot-app](https://github.com/qwerty123yucy/vroot-app), as an outer `proot` tracer intercepts `SIGSYS`.
+5. **Reserved runtime ABI boundaries**: Guest processes cannot stack their own `seccomp` filters (`seccomp()` returns `ENOSYS`; `PR_GET_SECCOMP` / `PR_GET_NO_NEW_PRIVS` report `0` and `PR_SET_SECCOMP` returns `EACCES`), `SIGSYS` is reserved for the dispatcher (non-`SYS_SECCOMP` `SIGSYS` signals are not forwarded to guest handlers), and `openat2()` with non-zero `RESOLVE_*` confinement flags explicitly returns `ENOSYS` rather than silently ignoring them.
 
 ---
 
@@ -103,7 +104,7 @@ Custom Termux（`targetSdk=28`）可直接从应用数据目录执行二进制�
    - 约 50 个路径、进程、套接字与虚拟身份相关系统调用按平衡二叉树（`O(log N)`）分发至进程内 `SECCOMP_RET_TRAP`（`SIGSYS`）处理器。
 
 2. **真实内核 `execve` 与匿名 `memfd` 交接（[elf.c](src/elf.c)）**  
-   Guest 调用 `execve`/`execveat` 时，`vr_prepare_and_exec` 在不改动任何共享进程状态的前提下完成客户机路径翻译、`#!` 脚本链展开以及目标 ELF 与 `PT_INTERP`（如 `/lib/ld-linux-aarch64.so.1`）头部校验；校验通过后将配置与虚拟凭据写入匿名 `memfd`，对 `vroot` 自身发起真实内核 `execve`。多线程 `de_thread` 清理、`CLONE_VFORK` 父进程唤醒、`FD_CLOEXEC` 关闭、信号处理器与定时器重置、`/proc/<pid>/cmdline` 更新由 Linux 内核原生完成；新映像启动后直接通过文件映射加载 `ET_EXEC` / `ET_DYN` 段并修补栈上 `auxv`。
+   Guest 调用 `execve`/`execveat` 时，`vr_prepare_and_exec` 在不改动客户机栈/堆内存与虚拟凭据的前提下完成路径翻译、`#!` 脚本链展开以及目标 ELF 与 `PT_INTERP`（如 `/lib/ld-linux-aarch64.so.1`）头部校验；校验通过后将配置与虚拟凭据写入匿名 `memfd`，对 `vroot` 自身发起真实内核 `execve`。多线程 `de_thread` 清理、`CLONE_VFORK` 父进程唤醒、`FD_CLOEXEC` 关闭、信号处理器与定时器重置、`/proc/<pid>/cmdline` 更新由 Linux 内核原生完成；新映像启动后直接通过文件映射加载 `ET_EXEC` / `ET_DYN` 段并修补栈上 `auxv`。
 
 3. **零代码改写与关于修改 `.text` 热补丁的取舍**  
    默认文件映射路径下，运行时不扫描、不修补客户机 `.text` 指令，客户机可执行文件与动态库保持原始只读文件映射（`Private_Dirty = 0`）。  
@@ -172,6 +173,7 @@ vroot/
 1. **宿主执行权限边界**：在 `targetSdk >= 29`（`untrusted_app`）宿主中，`vroot` 二进制须位于 APK `nativeLibraryDir`（`apk_data_file`）；客户机根文件系统默认使用文件映射 `PROT_EXEC`，若宿主限制文件 `PROT_EXEC` 则自动回退至匿名 `execmem` 映射（亦可设 `VROOT_FORCE_ANON_EXEC=1` 显式启用）。
 2. **安全边界定位**：与 `proot` 相同，`vroot` 用于非特权开发环境下的文件系统路径重定位与伪 root 兼容，**不是安全隔离沙箱**，不应用于隔离不可信恶意二进制。
 3. **不支持嵌套于 `proot` 内部运行**：`proot` 的 `ptrace` 追踪器会截留 `SIGSYS` 信号，请在原生 Termux 或独立 [vroot-app](https://github.com/qwerty123yucy/vroot-app) 中运行。
+4. **运行时保留的 ABI 边界**：客户机无法再叠加自身的 `seccomp` 过滤器（`seccomp()` 返回 `ENOSYS`，`PR_GET_SECCOMP` / `PR_GET_NO_NEW_PRIVS` 报告 `0`，`PR_SET_SECCOMP` 返回 `EACCES`）；`SIGSYS` 信号由分发器保留（非 `SYS_SECCOMP` 来源的 `SIGSYS` 不转发至客户机处理器）；带非零 `RESOLVE_*` 路径约束标志的 `openat2()` 明确返回 `ENOSYS`，不会静默忽略约束。
 
 ### 5. 许可证 / License
 

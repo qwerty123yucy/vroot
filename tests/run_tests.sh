@@ -8,7 +8,10 @@ cd "$(dirname "$0")/.."
 make -s
 
 echo "[1/4] Local ELF & freestanding static invariants..."
-if ! grep -q 'vroot' /proc/version 2>/dev/null; then
+TRACER_PID=$(awk '/^TracerPid:/ {print $2}' /proc/self/status 2>/dev/null || echo 0)
+if grep -q 'vroot' /proc/version 2>/dev/null || [ -n "${PROOT_TMP_DIR:-}" ] || [ "${TRACER_PID:-0}" -ne 0 ]; then
+    echo "  [SKIP] Nested tracer/proot/vroot detected (TracerPid=$TRACER_PID); skipping host --probe"
+else
     ./build/vroot --probe
 fi
 SIMD_HITS=$(objdump -d ./build/vroot | grep -Ec '\b(fmov|ldr\s+[qdsb][0-9]|str\s+[qdsb][0-9]|stp\s+[qd][0-9])' || true)
@@ -22,10 +25,18 @@ if [ "$X28_HITS" -ne 0 ]; then
     echo "FAIL: found $X28_HITS instructions clobbering Go g-register x28!" >&2
     exit 1
 fi
+X18_HITS=$(objdump -d ./build/vroot | grep -E '\bx18\b' | grep -vc 'mov\s*x18, #0x0' || true)
+if [ "$X18_HITS" -ne 0 ]; then
+    echo "FAIL: found $X18_HITS instructions touching Android platform register x18!" >&2
+    exit 1
+fi
 echo "  [PASS] Register x28 (Go g) & x18 (Android SCS) strictly preserved"
 
 if ! ssh -o ConnectTimeout=3 avf 'true' 2>/dev/null; then
-    echo "SKIP: ssh avf not reachable for native kernel trap suite"
+    echo "SKIP: ssh avf not reachable — static binary checks passed, kernel trap torture & benchmarks were NOT run"
+    if [ "${VROOT_REQUIRE_AVF:-0}" = "1" ]; then
+        exit 1
+    fi
     exit 0
 fi
 

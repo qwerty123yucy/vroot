@@ -155,7 +155,7 @@ long vr_l2s_linkat(const char *old_host, const char *new_host) {
     char *lt = ar->buf[0], *interm = ar->buf[1], *old_backing = ar->buf[2];
     char *new_backing = ar->buf[3], *scr = ar->buf[4];
 
-    vr_spin_lock(&g_l2s_lock);
+    vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_l2s_lock);
     ssize_t rl = sys_readlinkat(AT_FDCWD, old_host, lt, VR_PATH_MAX - 1);
 
     if (rl > 0) {
@@ -163,19 +163,19 @@ long vr_l2s_linkat(const char *old_host, const char *new_host) {
         if (vr_is_l2s_target(lt)) {
             uint32_t count = 1;
             if (inspect_l2s_chain(lt, interm, old_backing, scr, &count) < 0) {
-                vr_spin_unlock(&g_l2s_lock);
+                vr_spin_unlock_irqrestore(&g_l2s_lock, saved_mask);
                 vr_arena_release(ar);
                 return -ENOENT;
             }
             if (count >= 9999) {
-                vr_spin_unlock(&g_l2s_lock);
+                vr_spin_unlock_irqrestore(&g_l2s_lock, saved_mask);
                 vr_arena_release(ar);
                 return -EMLINK;
             }
             vr_snprintf(new_backing, VR_PATH_MAX, "%s.%04u", interm, count + 1);
             long rc = VR_SYS4(__NR_renameat, AT_FDCWD, old_backing, AT_FDCWD, new_backing);
             if (rc < 0) {
-                vr_spin_unlock(&g_l2s_lock);
+                vr_spin_unlock_irqrestore(&g_l2s_lock, saved_mask);
                 vr_arena_release(ar);
                 return rc;
             }
@@ -185,7 +185,7 @@ long vr_l2s_linkat(const char *old_host, const char *new_host) {
                 VR_SYS4(__NR_renameat, AT_FDCWD, new_backing, AT_FDCWD, old_backing);
                 atomic_update_symlink(interm, old_backing, scr);
             }
-            vr_spin_unlock(&g_l2s_lock);
+            vr_spin_unlock_irqrestore(&g_l2s_lock, saved_mask);
             vr_arena_release(ar);
             return rc;
         }
@@ -194,7 +194,7 @@ long vr_l2s_linkat(const char *old_host, const char *new_host) {
     struct vr_stat ost;
     long sr = sys_newfstatat(AT_FDCWD, old_host, &ost, AT_SYMLINK_NOFOLLOW);
     if (sr < 0 || S_ISDIR(ost.st_mode)) {
-        vr_spin_unlock(&g_l2s_lock);
+        vr_spin_unlock_irqrestore(&g_l2s_lock, saved_mask);
         vr_arena_release(ar);
         return sr < 0 ? sr : -EPERM;
     }
@@ -235,7 +235,7 @@ long vr_l2s_linkat(const char *old_host, const char *new_host) {
         }
     }
 
-    vr_spin_unlock(&g_l2s_lock);
+    vr_spin_unlock_irqrestore(&g_l2s_lock, saved_mask);
     vr_arena_release(ar);
     return rc;
 }
@@ -264,7 +264,7 @@ void vr_l2s_post_unlink(const char saved_interm[VR_PATH_MAX]) {
         return;
 
     char *btarget = ar->buf[0], *old_backing = ar->buf[1], *new_backing = ar->buf[2], *scr = ar->buf[3];
-    vr_spin_lock(&g_l2s_lock);
+    vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_l2s_lock);
     ssize_t rl = sys_readlinkat(AT_FDCWD, saved_interm, btarget, VR_PATH_MAX - 1);
     if (rl > 0) {
         btarget[rl] = '\0';
@@ -289,6 +289,6 @@ void vr_l2s_post_unlink(const char saved_interm[VR_PATH_MAX]) {
                 atomic_update_symlink(saved_interm, new_backing, scr);
         }
     }
-    vr_spin_unlock(&g_l2s_lock);
+    vr_spin_unlock_irqrestore(&g_l2s_lock, saved_mask);
     vr_arena_release(ar);
 }

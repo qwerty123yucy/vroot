@@ -120,7 +120,38 @@ static void test_vfs_and_proc(void) {
     CHECK(statfs("/dev/shm", &sfs) == 0 && sfs.f_type == 0x01021994L,
           "/dev/shm f_type=0x%lx", (unsigned long)sfs.f_type);
 
-    printf("  [PASS] Suite 1: VFS containment, symlinks, /proc & /dev/shm\n");
+    /* Read-only bind (:ro on /usr) must reject mutations with EROFS */
+    errno = 0;
+    CHECK(open("/usr/.vroot_ro_probe", O_WRONLY | O_CREAT, 0644) == -1 && errno == EROFS,
+          "expected EROFS on :ro open(O_CREAT)");
+    errno = 0;
+    CHECK(mkdir("/usr/.vroot_ro_dir", 0755) == -1 && errno == EROFS,
+          "expected EROFS on :ro mkdir");
+    errno = 0;
+    CHECK(unlink("/usr/bin") == -1 && errno == EROFS,
+          "expected EROFS on :ro unlink");
+    errno = 0;
+    CHECK(chmod("/usr", 0755) == -1 && errno == EROFS,
+          "expected EROFS on :ro chmod");
+    errno = 0;
+    CHECK(access("/usr", W_OK) == -1 && (errno == EROFS || errno == EACCES),
+          "expected EROFS/EACCES on :ro access(W_OK)");
+
+    /* openat2: resolve==0 works; non-zero RESOLVE_* must return ENOSYS (never silently ignored) */
+    struct { uint64_t flags; uint64_t mode; uint64_t resolve; } how = { O_RDONLY, 0, 0 };
+    int o2fd = (int)syscall(SYS_openat2, AT_FDCWD, "/etc/vroot_marker", &how, sizeof(how));
+    CHECK(o2fd >= 0, "openat2(resolve=0) failed");
+    close(o2fd);
+    how.resolve = 0x08; /* RESOLVE_BENEATH */
+    errno = 0;
+    CHECK(syscall(SYS_openat2, AT_FDCWD, "/etc/vroot_marker", &how, sizeof(how)) == -1 &&
+          errno == ENOSYS, "openat2(RESOLVE_BENEATH) must return ENOSYS");
+    how.resolve = 0x04; /* RESOLVE_NO_SYMLINKS */
+    errno = 0;
+    CHECK(syscall(SYS_openat2, AT_FDCWD, "/etc/vroot_marker", &how, sizeof(how)) == -1 &&
+          errno == ENOSYS, "openat2(RESOLVE_NO_SYMLINKS) must return ENOSYS");
+
+    printf("  [PASS] Suite 1: VFS containment, :ro binds, openat2, symlinks, /proc & /dev/shm\n");
 }
 
 /* 2. .l2s Hardlink Emulation + Relocated proot-distro .l2s Compatibility */
@@ -275,6 +306,24 @@ static void test_long_unix_socket(void) {
     CHECK(getsockname(acc, (struct sockaddr *)&bound_sa, &bound_len) == 0, "getsockname");
     CHECK(strcmp(bound_sa.sun_path, spath) == 0,
           "getsockname leaked host prefix: %s", bound_sa.sun_path);
+
+    /* Short-buffer regression: detranslation must NEVER overwrite past caller capacity */
+    struct {
+        unsigned char buf[16];
+        unsigned char canary[16];
+    } short_box;
+    memset(short_box.buf, 0, sizeof(short_box.buf));
+    memset(short_box.canary, 0x5A, sizeof(short_box.canary));
+    socklen_t short_len = sizeof(short_box.buf);
+    CHECK(getsockname(acc, (struct sockaddr *)short_box.buf, &short_len) == 0,
+          "short getsockname failed");
+    CHECK(short_len == (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(spath) + 1),
+          "short getsockname full length mismatch: got %u", short_len);
+    for (size_t i = 0; i < sizeof(short_box.canary); i++)
+        CHECK(short_box.canary[i] == 0x5A, "short getsockname overflowed caller buffer at +%zu!", i);
+    CHECK(memcmp(short_box.buf + offsetof(struct sockaddr_un, sun_path), spath,
+                 sizeof(short_box.buf) - offsetof(struct sockaddr_un, sun_path)) == 0,
+          "short getsockname truncated prefix mismatch");
 
     struct ucred cred;
     socklen_t clen = sizeof(cred);
@@ -443,7 +492,9 @@ static void sigchld_tracker(int sig) {
 static void reentrant_sigusr1(int sig) {
     (void)sig;
     struct stat st;
-    if (stat("/etc/vroot_marker", &st) == 0 && st.st_uid == 0 && getuid() == 0)
+    struct sigaction osa;
+    if (stat("/etc/vroot_marker", &st) == 0 && st.st_uid == 0 &&
+        getuid() == 0 && sigaction(SIGSYS, NULL, &osa) == 0)
         g_sig_reentrant_hits++;
 }
 
@@ -486,6 +537,10 @@ static void test_signal_reentrancy_and_fifo_eintr(void) {
         int fd = open("/etc/vroot_marker", O_RDONLY);
         if (fd >= 0) close(fd);
         getcwd(buf, sizeof(buf));
+        /* Stress cred_seq / cred_lock & sig_lock writer windows under async SIGUSR1 */
+        CHECK(syscall(SYS_setresuid, 0, 0, 0) == 0, "setresuid(0,0,0)");
+        struct sigaction osa;
+        CHECK(sigaction(SIGSYS, NULL, &osa) == 0, "sigaction(SIGSYS)");
     }
     arg.stop = 1;
     pthread_join(sp, NULL);

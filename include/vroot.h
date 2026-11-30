@@ -110,6 +110,7 @@ void vr_dircache_invalidate_all(void);
 int  vr_translate_path(int dirfd, const char *guest_in, enum vr_resolve_mode mode,
                        char out_host[VR_PATH_MAX], char out_guest[VR_PATH_MAX]);
 int  vr_detranslate_path(const char *host_path, char out_guest[VR_PATH_MAX]);
+bool vr_guest_is_readonly(const char *guest_canon);
 bool vr_host_is_under_shm_or_tmp(const char *host_path);
 long vr_retry_with_dac_override(const char *host_path, bool is_dir_op,
                                 long (*op)(const char *path, void *ctx), void *ctx);
@@ -146,5 +147,26 @@ void vr_complete_handoff_and_jump(uintptr_t raw_sp, int handoff_fd) __attribute_
 /* trap.c */
 int  vr_install_sigsys_handler(void);
 struct vr_cred vr_get_current_cred(void);
+
+/* Async-signal-safe spinlock wrapper: masks all maskable async signals (while
+ * keeping SIGSYS and synchronous fault signals unmasked) before acquiring a
+ * spinlock or entering a seqlock writer critical section, preventing same-thread
+ * nested SIGSYS self-deadlock when a guest async signal arrives mid-update. */
+static inline vr_sigset_t vr_spin_lock_irqsave(vr_spinlock_t *lk) {
+    vr_sigset_t block, saved;
+    block.sig[0] = ~((1ULL << (SIGSYS - 1)) | (1ULL << (SIGILL - 1)) |
+                     (1ULL << (SIGTRAP - 1)) | (1ULL << (SIGBUS - 1)) |
+                     (1ULL << (SIGFPE - 1)) | (1ULL << (SIGSEGV - 1)));
+    saved.sig[0] = 0;
+    VR_SYS4(__NR_rt_sigprocmask, SIG_BLOCK, &block, &saved, sizeof(vr_sigset_t));
+    vr_spin_lock(lk);
+    return saved;
+}
+
+static inline void vr_spin_unlock_irqrestore(vr_spinlock_t *lk, vr_sigset_t saved) {
+    vr_spin_unlock(lk);
+    saved.sig[0] &= ~(1ULL << (SIGSYS - 1));
+    VR_SYS4(__NR_rt_sigprocmask, SIG_SETMASK, &saved, NULL, sizeof(vr_sigset_t));
+}
 
 #endif /* VROOT_H */
