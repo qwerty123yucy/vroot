@@ -340,7 +340,7 @@ static long handle_statx(int dfd, const char *gpath, int flags, unsigned int mas
         return r;
     }
 
-    vr_l2s_statx_fixup(host_path, stx);
+    vr_l2s_statx_fixup(host_path, mask, stx);
     spoof_statx_ids(stx);
     vr_arena_release(ar);
     return 0;
@@ -724,14 +724,14 @@ static long dispatch_cred_syscall(int nr, long a0, long a1, long a2) {
         long sr = sys_fstat((int)a0, &st);
         if (sr < 0) return sr;
         long r = VR_SYS3(__NR_fchown, a0, a1, a2);
-        if (r == -EPERM && (cr.euid == 0 || cr.caps_effective))
+        if ((r == -EPERM || r == -EACCES) && (cr.euid == 0 || cr.caps_effective))
             return 0;
         return r;
     }
 
     case __NR_fchmod: {
         long r = VR_SYS2(__NR_fchmod, a0, a1);
-        if (r == -EPERM && (cr.euid == 0 || cr.caps_effective))
+        if ((r == -EPERM || r == -EACCES) && (cr.euid == 0 || cr.caps_effective))
             r = VR_SYS2(__NR_fchmod, a0, (mode_t)a1 & ~(S_ISUID | S_ISGID));
         return r;
     }
@@ -910,7 +910,7 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
         long sr = sys_newfstatat(AT_FDCWD, host1, &st, AT_SYMLINK_NOFOLLOW);
         if (sr < 0) OUT(sr);
         long r = VR_SYS5(__NR_fchownat, AT_FDCWD, host1, a2, a3, AT_SYMLINK_NOFOLLOW);
-        if (r == -EPERM && g_cfg.id_mode != VR_ID_NONE) {
+        if ((r == -EPERM || r == -EACCES) && g_cfg.id_mode != VR_ID_NONE) {
             struct vr_cred cr = vr_get_current_cred();
             if (cr.euid == 0 || cr.caps_effective)
                 OUT(0);
@@ -940,7 +940,7 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
             }
         }
         long r = VR_SYS4(__NR_fchmodat, AT_FDCWD, host1, a2, 0);
-        if (r == -EPERM && g_cfg.id_mode != VR_ID_NONE)
+        if ((r == -EPERM || r == -EACCES) && g_cfg.id_mode != VR_ID_NONE)
             r = VR_SYS4(__NR_fchmodat, AT_FDCWD, host1, (mode_t)a2 & ~(S_ISUID | S_ISGID), 0);
         OUT(r);
     }

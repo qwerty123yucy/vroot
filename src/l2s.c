@@ -97,7 +97,7 @@ int vr_l2s_stat_fixup(const char *host_path, struct vr_stat *st) {
     return 0;
 }
 
-int vr_l2s_statx_fixup(const char *host_path, struct vr_statx *stx) {
+int vr_l2s_statx_fixup(const char *host_path, unsigned int mask, struct vr_statx *stx) {
     if (!g_cfg.enable_l2s)
         return 0;
     struct vr_arena *ar = vr_arena_acquire();
@@ -123,7 +123,7 @@ int vr_l2s_statx_fixup(const char *host_path, struct vr_statx *stx) {
     lt[rl] = '\0';
     uint32_t nlink = 1;
     if (vr_is_l2s_target(lt) && inspect_l2s_chain(lt, interm, backing, scr, &nlink) == 0) {
-        if (VR_SYS5(__NR_statx, AT_FDCWD, backing, AT_SYMLINK_NOFOLLOW, 0x7ffU, stx) == 0)
+        if (VR_SYS5(__NR_statx, AT_FDCWD, backing, AT_SYMLINK_NOFOLLOW, mask | 0x7ffU, stx) == 0)
             stx->stx_nlink = nlink;
     }
     vr_arena_release(ar);

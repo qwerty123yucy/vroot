@@ -117,7 +117,7 @@ long vr_retry_with_dac_override(const char *host_path, bool is_dir_op,
 /* l2s.c */
 bool vr_is_l2s_target(const char *link_target);
 int  vr_l2s_stat_fixup(const char *host_path, struct vr_stat *st);
-int  vr_l2s_statx_fixup(const char *host_path, struct vr_statx *stx);
+int  vr_l2s_statx_fixup(const char *host_path, unsigned int mask, struct vr_statx *stx);
 long vr_l2s_linkat(const char *old_host, const char *new_host);
 void vr_l2s_pre_unlink(const char *host_path, char saved_interm[VR_PATH_MAX]);
 void vr_l2s_post_unlink(const char saved_interm[VR_PATH_MAX]);
