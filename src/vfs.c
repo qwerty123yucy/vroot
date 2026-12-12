@@ -449,6 +449,8 @@ int vr_translate_path(int dirfd, const char *guest_in, enum vr_resolve_mode mode
     vr_strlcpy(pending, guest_in, VR_PATH_MAX);
     size_t p_pos = 0;
     int symlinks = 0;
+    /* Final component is an l2s link to follow; link_target keeps its target. */
+    bool final_l2s = false;
 
     for (;;) {
         while (pending[p_pos] == '/')
@@ -581,8 +583,7 @@ int vr_translate_path(int dirfd, const char *guest_in, enum vr_resolve_mode mode
         if (g_cfg.enable_l2s && vr_is_l2s_target(link_target)) {
             if (!is_last || step_trailing_slash)
                 RET(-ENOTDIR);
-            if (mode == VR_RES_FOLLOW || mode == VR_RES_FOLLOW_CREAT)
-                resolve_l2s_backing(link_target, cur_host, spliced, aux_buf);
+            final_l2s = (mode == VR_RES_FOLLOW || mode == VR_RES_FOLLOW_CREAT);
             break;
         }
 
@@ -621,14 +622,8 @@ int vr_translate_path(int dirfd, const char *guest_in, enum vr_resolve_mode mode
     if (map_guest_to_host(cur_guest, cur_host) < 0)
         RET(-ENAMETOOLONG);
 
-    if (g_cfg.enable_l2s && (mode == VR_RES_FOLLOW || mode == VR_RES_FOLLOW_CREAT)) {
-        ssize_t rl = sys_readlinkat(AT_FDCWD, cur_host, link_target, VR_PATH_MAX - 1);
-        if (rl > 0) {
-            link_target[rl] = '\0';
-            if (vr_is_l2s_target(link_target))
-                resolve_l2s_backing(link_target, cur_host, spliced, aux_buf);
-        }
-    }
+    if (final_l2s)
+        resolve_l2s_backing(link_target, cur_host, spliced, aux_buf);
 
     vr_strlcpy(out_host, cur_host, VR_PATH_MAX);
     if (orig_trailing_slash) {

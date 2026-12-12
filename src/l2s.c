@@ -64,9 +64,30 @@ static int inspect_l2s_chain(const char *link_target,
     return 0;
 }
 
+/* nlink encoded in an l2s backing file name ("<l2s_dir>/<name>.NNNN"), or 0. */
+static uint32_t l2s_backing_name_nlink(const char *host_path) {
+    if (vr_strncmp(host_path, g_cfg.l2s_dir, g_cfg.l2s_len) != 0 ||
+        host_path[g_cfg.l2s_len] != '/')
+        return 0;
+    size_t hlen = vr_strlen(host_path);
+    if (hlen <= 5 || host_path[hlen - 5] != '.')
+        return 0;
+    const char *end = NULL;
+    long c = vr_parse_long(host_path + hlen - 4, 10, &end);
+    return (end && *end == '\0' && c >= 1) ? (uint32_t)c : 0;
+}
+
+/* Both fixups receive a no-follow stat of host_path, so only a symlink result can
+ * be an l2s link; other results need just the backing-name check. */
 int vr_l2s_stat_fixup(const char *host_path, struct vr_stat *st) {
     if (!g_cfg.enable_l2s)
         return 0;
+    uint32_t nlink = 0;
+    if (!S_ISLNK(st->st_mode)) {
+        if ((nlink = l2s_backing_name_nlink(host_path)) != 0)
+            st->st_nlink = nlink;
+        return 0;
+    }
     struct vr_arena *ar = vr_arena_acquire();
     if (!ar)
         return 0;
@@ -74,21 +95,13 @@ int vr_l2s_stat_fixup(const char *host_path, struct vr_stat *st) {
     char *lt = ar->buf[0], *interm = ar->buf[1], *backing = ar->buf[2], *scr = ar->buf[3];
     ssize_t rl = sys_readlinkat(AT_FDCWD, host_path, lt, VR_PATH_MAX - 1);
     if (rl <= 0) {
-        if (vr_strncmp(host_path, g_cfg.l2s_dir, g_cfg.l2s_len) == 0 &&
-            host_path[g_cfg.l2s_len] == '/') {
-            size_t hlen = vr_strlen(host_path);
-            if (hlen > 5 && host_path[hlen - 5] == '.') {
-                const char *end = NULL;
-                long c = vr_parse_long(host_path + hlen - 4, 10, &end);
-                if (end && *end == '\0' && c >= 1)
-                    st->st_nlink = (uint32_t)c;
-            }
-        }
+        if ((nlink = l2s_backing_name_nlink(host_path)) != 0)
+            st->st_nlink = nlink;
         vr_arena_release(ar);
         return 0;
     }
     lt[rl] = '\0';
-    uint32_t nlink = 1;
+    nlink = 1;
     if (vr_is_l2s_target(lt) && inspect_l2s_chain(lt, interm, backing, scr, &nlink) == 0) {
         if (sys_newfstatat(AT_FDCWD, backing, st, AT_SYMLINK_NOFOLLOW) == 0)
             st->st_nlink = nlink;
@@ -100,6 +113,12 @@ int vr_l2s_stat_fixup(const char *host_path, struct vr_stat *st) {
 int vr_l2s_statx_fixup(const char *host_path, unsigned int mask, struct vr_statx *stx) {
     if (!g_cfg.enable_l2s)
         return 0;
+    uint32_t nlink = 0;
+    if ((stx->stx_mask & STATX_TYPE) && !S_ISLNK(stx->stx_mode)) {
+        if ((nlink = l2s_backing_name_nlink(host_path)) != 0)
+            stx->stx_nlink = nlink;
+        return 0;
+    }
     struct vr_arena *ar = vr_arena_acquire();
     if (!ar)
         return 0;
@@ -107,21 +126,13 @@ int vr_l2s_statx_fixup(const char *host_path, unsigned int mask, struct vr_statx
     char *lt = ar->buf[0], *interm = ar->buf[1], *backing = ar->buf[2], *scr = ar->buf[3];
     ssize_t rl = sys_readlinkat(AT_FDCWD, host_path, lt, VR_PATH_MAX - 1);
     if (rl <= 0) {
-        if (vr_strncmp(host_path, g_cfg.l2s_dir, g_cfg.l2s_len) == 0 &&
-            host_path[g_cfg.l2s_len] == '/') {
-            size_t hlen = vr_strlen(host_path);
-            if (hlen > 5 && host_path[hlen - 5] == '.') {
-                const char *end = NULL;
-                long c = vr_parse_long(host_path + hlen - 4, 10, &end);
-                if (end && *end == '\0' && c >= 1)
-                    stx->stx_nlink = (uint32_t)c;
-            }
-        }
+        if ((nlink = l2s_backing_name_nlink(host_path)) != 0)
+            stx->stx_nlink = nlink;
         vr_arena_release(ar);
         return 0;
     }
     lt[rl] = '\0';
-    uint32_t nlink = 1;
+    nlink = 1;
     if (vr_is_l2s_target(lt) && inspect_l2s_chain(lt, interm, backing, scr, &nlink) == 0) {
         if (VR_SYS5(__NR_statx, AT_FDCWD, backing, AT_SYMLINK_NOFOLLOW, mask | 0x7ffU, stx) == 0)
             stx->stx_nlink = nlink;
