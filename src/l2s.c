@@ -95,8 +95,6 @@ int vr_l2s_stat_fixup(const char *host_path, struct vr_stat *st) {
     char *lt = ar->buf[0], *interm = ar->buf[1], *backing = ar->buf[2], *scr = ar->buf[3];
     ssize_t rl = sys_readlinkat(AT_FDCWD, host_path, lt, VR_PATH_MAX - 1);
     if (rl <= 0) {
-        if ((nlink = l2s_backing_name_nlink(host_path)) != 0)
-            st->st_nlink = nlink;
         vr_arena_release(ar);
         return 0;
     }

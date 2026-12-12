@@ -635,13 +635,17 @@ static long handle_sockaddr_out_3or4(int nr, long a0, void *addr,
 
 static long handle_recvfrom_sockaddr(long a0, long a1, long a2, long a3,
                                      void *addr, socklen_t *addrlen_ptr) {
-    if (!addr || !addrlen_ptr || vr_netlink_is_fake((int)a0)) {
+    if (!addr || !addrlen_ptr)
+        return VR_SYS6(__NR_recvfrom, a0, a1, a2, a3, addr, addrlen_ptr);
+    socklen_t orig_cap = *addrlen_ptr;
+    if (vr_netlink_is_fake((int)a0)) {
         long r = VR_SYS6(__NR_recvfrom, a0, a1, a2, a3, addr, addrlen_ptr);
-        if (r >= 0 && addr && addrlen_ptr && vr_netlink_is_fake((int)a0))
-            vr_netlink_fix_recvfrom((int)a0, addr, addrlen_ptr);
+        if (r >= 0) {
+            vr_netlink_fix_recvfrom((int)a0, addr, &orig_cap);
+            *addrlen_ptr = orig_cap;
+        }
         return r;
     }
-    socklen_t orig_cap = *addrlen_ptr;
     if (orig_cap < sizeof(struct vr_sockaddr_un)) {
         uint8_t kbuf[128];
         socklen_t klen = sizeof(kbuf);
@@ -657,17 +661,17 @@ static long handle_recvfrom_sockaddr(long a0, long a1, long a2, long a3,
 }
 
 static long handle_recvmsg_sockaddr(long a0, struct vr_msghdr *m, long a2) {
-    if (!m || !m->msg_name || vr_netlink_is_fake((int)a0)) {
-        socklen_t orig_namelen = m ? m->msg_namelen : 0;
+    if (!m || !m->msg_name)
+        return VR_SYS3(__NR_recvmsg, a0, m, a2);
+    socklen_t orig_namelen = m->msg_namelen;
+    if (vr_netlink_is_fake((int)a0)) {
         long r = VR_SYS3(__NR_recvmsg, a0, m, a2);
-        if (r >= 0 && m && m->msg_name && orig_namelen > 0 && vr_netlink_is_fake((int)a0)) {
-            socklen_t cap = orig_namelen;
-            vr_netlink_fix_recvfrom((int)a0, m->msg_name, &cap);
-            m->msg_namelen = cap;
+        if (r >= 0 && orig_namelen > 0) {
+            vr_netlink_fix_recvfrom((int)a0, m->msg_name, &orig_namelen);
+            m->msg_namelen = orig_namelen;
         }
         return r;
     }
-    socklen_t orig_namelen = m->msg_namelen;
     if (orig_namelen < sizeof(struct vr_sockaddr_un)) {
         struct vr_msghdr mcopy = *m;
         uint8_t kbuf[128];
