@@ -5,7 +5,8 @@
  *   1. Kill non-AArch64 ABIs.
  *   2. Allow any syscall whose instruction pointer lies in [__vr_gate_start, __vr_gate_end).
  *   3. Argument-predicated fast allow for query-only rt_sigaction, query-only
- *      rt_sigprocmask, and hot prctl ops (e.g. PR_SET_VMA_ANON_NAME).
+ *      rt_sigprocmask, hot prctl ops (e.g. PR_SET_VMA_ANON_NAME), and socket /
+ *      accept4 / recvfrom / utimensat / getsockopt calls vroot does not rewrite.
  *   4. O(log N) binary search tree over ENOSYS & SECCOMP_RET_TRAP syscall numbers.
  *   5. Allow all remaining syscalls (read, write, futex, epoll, mmap, clone, ...).
  */
@@ -77,23 +78,20 @@ static const int k_base_trap_nrs[] = {
     __NR_openat2,
     __NR_readlinkat,
     __NR_newfstatat,
-    __NR_utimensat,
     __NR_statx,
     __NR_name_to_handle_at,
     /* Execution & process */
     __NR_execve,
     __NR_execveat,
     __NR_uname,
-    /* Sockets (AF_UNIX sun_path & Android NETLINK_ROUTE fallback) */
-    __NR_socket,
+    /* Sockets (AF_UNIX sun_path & fake NETLINK_ROUTE fds); socket, accept4 and
+     * recvfrom are argument-filtered in vr_install_seccomp. */
     __NR_bind,
     __NR_connect,
     __NR_accept,
-    __NR_accept4,
     __NR_getsockname,
     __NR_getpeername,
     __NR_sendto,
-    __NR_recvfrom,
     __NR_sendmsg,
     __NR_recvmsg,
 };
@@ -119,7 +117,6 @@ static const int k_id_trap_nrs[] = {
     __NR_capset,
     __NR_fchown,
     __NR_fchmod,
-    __NR_getsockopt, /* SO_PEERCRED */
 };
 
 bool vr_nr_is_enosys(long nr) {
@@ -178,6 +175,33 @@ static void bst_emit(struct vr_sock_filter *prog, int *idx,
 
     bst_emit(prog, idx, entries, lo, mid, trap_idx, enosys_idx, allow_idx);
     bst_emit(prog, idx, entries, mid + 1, hi, trap_idx, enosys_idx, allow_idx);
+}
+
+static uint32_t arg_offset(unsigned int argi) {
+    return (uint32_t)(offsetof(struct vr_seccomp_data, args) + argi * sizeof(uint64_t));
+}
+
+/* nr traps only when the 64-bit args[argi] is non-zero (an optional pointer). */
+static void emit_trap_if_arg_set(struct vr_sock_filter *prog, int *idx,
+                                 uint32_t nr, unsigned int argi) {
+    uint32_t off = arg_offset(argi);
+    prog[(*idx)++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 6);
+    prog[(*idx)++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, off);
+    prog[(*idx)++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3);
+    prog[(*idx)++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, off + 4);
+    prog[(*idx)++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1);
+    prog[(*idx)++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    prog[(*idx)++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+}
+
+/* nr traps only when the int-typed args[argi] equals val; the kernel ignores the upper word. */
+static void emit_trap_if_arg_eq(struct vr_sock_filter *prog, int *idx,
+                                uint32_t nr, unsigned int argi, uint32_t val) {
+    prog[(*idx)++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 4);
+    prog[(*idx)++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg_offset(argi));
+    prog[(*idx)++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, val, 1, 0);
+    prog[(*idx)++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    prog[(*idx)++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
 }
 
 int vr_install_seccomp(void) {
@@ -250,13 +274,7 @@ int vr_install_seccomp(void) {
     prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
 
     /* 3b. rt_sigprocmask(how, set, oldset, sz): trap ONLY when set != NULL */
-    prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigprocmask, 0, 6);
-    prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct vr_seccomp_data, args[1]));
-    prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3);
-    prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct vr_seccomp_data, args[1]) + 4);
-    prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1);
-    prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-    prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    emit_trap_if_arg_set(prog, &idx, __NR_rt_sigprocmask, 1);
 
     /* 3c. prctl(option, ...): trap ONLY PR_GET_SECCOMP / PR_SET_SECCOMP / PR_GET_NO_NEW_PRIVS */
     prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 6);
@@ -275,6 +293,23 @@ int vr_install_seccomp(void) {
         prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 2);
         prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct vr_seccomp_data, args[3]));
         prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_ANONYMOUS, 0, 1);
+        prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+
+    /* 3e. Trap these only in the argument shapes their handlers rewrite; every other
+     *     call is a plain pass-through in trap.c and runs untrapped. */
+    emit_trap_if_arg_eq(prog, &idx, __NR_socket, 0, AF_NETLINK);    /* fake NETLINK_ROUTE */
+    emit_trap_if_arg_set(prog, &idx, __NR_accept4, 1);              /* peer sockaddr out */
+    emit_trap_if_arg_set(prog, &idx, __NR_recvfrom, 4);             /* source sockaddr out */
+    emit_trap_if_arg_set(prog, &idx, __NR_utimensat, 1);            /* path (NULL = futimens) */
+    if (g_cfg.id_mode != VR_ID_NONE) {
+        /* getsockopt(fd, SOL_SOCKET, SO_PEERCRED, ...): peer uid/gid rewrite */
+        prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getsockopt, 0, 6);
+        prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg_offset(1));
+        prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOL_SOCKET, 0, 2);
+        prog[idx++] = VR_BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg_offset(2));
+        prog[idx++] = VR_BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SO_PEERCRED, 1, 0);
         prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
         prog[idx++] = VR_BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
