@@ -151,6 +151,21 @@ static void test_vfs_and_proc(void) {
     CHECK(syscall(SYS_openat2, AT_FDCWD, "/etc/vroot_marker", &how, sizeof(how)) == -1 &&
           errno == ENOSYS, "openat2(RESOLVE_NO_SYMLINKS) must return ENOSYS");
 
+    /* utimensat with a path is translated; futimens (NULL path) runs untrapped on the fd */
+    int ufd = open("/tmp/utime_probe", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(ufd >= 0, "create utime_probe");
+    struct timespec uts[2] = { { 1000000, 0 }, { 2000000, 0 } };
+    CHECK(utimensat(AT_FDCWD, "/tmp/utime_probe", uts, 0) == 0, "utimensat(path)");
+    struct stat ust;
+    CHECK(stat("/tmp/utime_probe", &ust) == 0 && ust.st_mtime == 2000000,
+          "mtime after utimensat(path)=%ld", (long)ust.st_mtime);
+    uts[1].tv_sec = 3000000;
+    CHECK(futimens(ufd, uts) == 0, "futimens");
+    CHECK(fstat(ufd, &ust) == 0 && ust.st_mtime == 3000000,
+          "mtime after futimens=%ld", (long)ust.st_mtime);
+    close(ufd);
+    unlink("/tmp/utime_probe");
+
     printf("  [PASS] Suite 1: VFS containment, :ro binds, openat2, symlinks, /proc & /dev/shm\n");
 }
 
@@ -177,6 +192,22 @@ static void test_l2s_hardlinks(void) {
     CHECK(sa.st_ino == sb.st_ino && sb.st_ino == sc.st_ino, "ino mismatch");
     CHECK(sa.st_nlink == 3 && sb.st_nlink == 3 && sc.st_nlink == 3,
           "expected st_nlink=3, got %lu", (unsigned long)sa.st_nlink);
+
+    /* Follow-mode stat via the slow resolver ("/./" defeats the clean-path fast path),
+     * directly and through a symlink whose target is an emulated hardlink */
+    struct stat sf;
+    CHECK(stat("/tmp/./hl_c", &sf) == 0 && S_ISREG(sf.st_mode) && sf.st_nlink == 3 &&
+          sf.st_ino == sa.st_ino, "stat through .l2s: mode=0%o nlink=%lu",
+          sf.st_mode, (unsigned long)sf.st_nlink);
+    unlink("/tmp/hl_sym");
+    CHECK(symlink("/tmp/hl_c", "/tmp/hl_sym") == 0, "symlink to hardlink");
+    CHECK(stat("/tmp/./hl_sym", &sf) == 0 && S_ISREG(sf.st_mode) && sf.st_nlink == 3,
+          "stat symlink->.l2s: mode=0%o nlink=%lu", sf.st_mode, (unsigned long)sf.st_nlink);
+    CHECK(lstat("/tmp/./hl_sym", &sf) == 0 && S_ISLNK(sf.st_mode), "lstat symlink->.l2s");
+    char hbuf[32];
+    read_text("/tmp/./hl_sym", hbuf, sizeof(hbuf));
+    CHECK(strcmp(hbuf, "hardlink-v1") == 0, "read through symlink->.l2s: %s", hbuf);
+    CHECK(unlink("/tmp/hl_sym") == 0, "unlink hl_sym");
 
     /* readlink on emulated hardlink must return EINVAL */
     char lbuf[128];
@@ -330,6 +361,23 @@ static void test_long_unix_socket(void) {
     CHECK(getsockopt(acc, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0, "SO_PEERCRED");
     CHECK(cred.uid == 0 && cred.gid == 0, "SO_PEERCRED uid=%u gid=%u", cred.uid, cred.gid);
 
+    /* Other getsockopt options and accept4 without a peer address run untrapped */
+    int stype = 0;
+    socklen_t stlen = sizeof(stype);
+    CHECK(getsockopt(acc, SOL_SOCKET, SO_TYPE, &stype, &stlen) == 0 && stype == SOCK_STREAM,
+          "SO_TYPE=%d", stype);
+    int cli2 = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(cli2 >= 0, "cli2 socket");
+    CHECK(connect(cli2, (struct sockaddr *)&sa, sizeof(sa)) == 0, "cli2 connect");
+    int acc2 = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
+    CHECK(acc2 >= 0, "accept4(NULL addr)");
+    CHECK(fcntl(acc2, F_GETFD) & FD_CLOEXEC, "accept4 lost SOCK_CLOEXEC");
+    clen = sizeof(cred);
+    CHECK(getsockopt(acc2, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 &&
+          cred.uid == 0 && cred.gid == 0, "acc2 SO_PEERCRED uid=%u gid=%u", cred.uid, cred.gid);
+    close(acc2);
+    close(cli2);
+
     close(acc);
     close(cli);
     close(srv);
@@ -360,6 +408,40 @@ static void test_long_unix_socket(void) {
           "normal short getsockname truncated prefix mismatch");
     close(nsrv);
     unlink(npath);
+
+    /* recvfrom with a source buffer detranslates the sender path; recv (NULL) is untrapped */
+    const char *dsrv = "/tmp/dg_srv.sock";
+    const char *dcli = "/tmp/dg_cli.sock";
+    unlink(dsrv);
+    unlink(dcli);
+    int ds = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int dc = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(ds >= 0 && dc >= 0, "dgram sockets");
+    struct sockaddr_un dsa = { .sun_family = AF_UNIX };
+    struct sockaddr_un dca = { .sun_family = AF_UNIX };
+    strncpy(dsa.sun_path, dsrv, sizeof(dsa.sun_path) - 1);
+    strncpy(dca.sun_path, dcli, sizeof(dca.sun_path) - 1);
+    CHECK(bind(ds, (struct sockaddr *)&dsa, sizeof(dsa)) == 0, "dgram bind srv");
+    CHECK(bind(dc, (struct sockaddr *)&dca, sizeof(dca)) == 0, "dgram bind cli");
+    CHECK(sendto(dc, "x", 1, 0, (struct sockaddr *)&dsa, sizeof(dsa)) == 1, "dgram sendto x");
+    struct sockaddr_un from;
+    socklen_t flen = sizeof(from);
+    char dbuf[4];
+    CHECK(recvfrom(ds, dbuf, sizeof(dbuf), 0, (struct sockaddr *)&from, &flen) == 1 &&
+          dbuf[0] == 'x', "recvfrom(addr)");
+    CHECK(strcmp(from.sun_path, dcli) == 0, "recvfrom leaked host path: %s", from.sun_path);
+    CHECK(sendto(dc, "y", 1, 0, (struct sockaddr *)&dsa, sizeof(dsa)) == 1, "dgram sendto y");
+    CHECK(recv(ds, dbuf, sizeof(dbuf), 0) == 1 && dbuf[0] == 'y', "recv(NULL addr)");
+    close(dc);
+    close(ds);
+    unlink(dcli);
+    unlink(dsrv);
+
+    /* socket(AF_NETLINK) stays trapped (fake NETLINK_ROUTE when the host blocks it);
+     * the AF_UNIX sockets above take the untrapped path */
+    int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0 /* NETLINK_ROUTE */);
+    CHECK(nl >= 0, "AF_NETLINK socket");
+    close(nl);
 
     printf("  [PASS] Suite 4: Long AF_UNIX sun_path (>108B host), short-buffer bounds & SO_PEERCRED\n");
 }
