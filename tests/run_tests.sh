@@ -14,23 +14,7 @@ if grep -q 'vroot' /proc/version 2>/dev/null || [ -n "${PROOT_TMP_DIR:-}" ] || [
 else
     ./build/vroot --probe
 fi
-SIMD_HITS=$(objdump -d ./build/vroot | grep -Ec '\b(fmov|ldr\s+[qdsb][0-9]|str\s+[qdsb][0-9]|stp\s+[qd][0-9])' || true)
-if [ "$SIMD_HITS" -ne 0 ]; then
-    echo "FAIL: found $SIMD_HITS SIMD/FP instructions in freestanding binary!" >&2
-    exit 1
-fi
-echo "  [PASS] Zero SIMD/FP instructions in vroot binary"
-X28_HITS=$(objdump -d ./build/vroot | grep -E '\bx28\b' | grep -vc 'mov\s*x28, #0x0' || true)
-if [ "$X28_HITS" -ne 0 ]; then
-    echo "FAIL: found $X28_HITS instructions clobbering Go g-register x28!" >&2
-    exit 1
-fi
-X18_HITS=$(objdump -d ./build/vroot | grep -E '\bx18\b' | grep -vc 'mov\s*x18, #0x0' || true)
-if [ "$X18_HITS" -ne 0 ]; then
-    echo "FAIL: found $X18_HITS instructions touching Android platform register x18!" >&2
-    exit 1
-fi
-echo "  [PASS] Register x28 (Go g) & x18 (Android SCS) strictly preserved"
+make -s check-static
 
 if ! ssh -o ConnectTimeout=3 avf 'true' 2>/dev/null; then
     echo "SKIP: ssh avf not reachable — static binary checks passed, kernel trap torture & benchmarks were NOT run"
@@ -80,6 +64,25 @@ VROOT_FORCE_L2S=1 setpriv --reuid=65534 --regid=65534 --clear-groups \
 # Test Android fake NETLINK_ROUTE fallback (Node.js 32x loop + Go net.Interfaces),
 # --strict-id0 fstat spoofing, and --kill-on-exit subreaper!
 echo "--- Testing fake NETLINK_ROUTE (Node.js 32x GC + Go net.Interfaces), --strict-id0, --kill-on-exit ---"
+VROOT_FORCE_FAKE_NETLINK=1 setpriv --reuid=65534 --regid=65534 --clear-groups \
+    /tmp/vroot -r /tmp/vr_test_rootfs -0 \
+    -b /usr:/usr:ro -b /lib:/lib:ro -b /bin:/bin:ro \
+    -w /tmp /usr/bin/python3 -c "
+import socket, struct
+s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+s.bind((0, 0))
+req = struct.pack(\"=IHHIIBBBB\", 20, 18, 0x301, 7, 0, 0, 0, 0, 0)
+s.sendto(req, (0, 0))
+p1 = s.recv(4096)
+_, t1, _, seq1, _ = struct.unpack_from(\"=IHHII\", p1, 0)
+assert t1 == 16 and seq1 == 7, f\"unexpected first reply: {t1} {seq1}\"
+p2, addr = s.recvfrom(4096)
+_, t2, _, seq2, _ = struct.unpack_from(\"=IHHII\", p2, 0)
+assert t2 == 3 and seq2 == 7 and addr == (0, 0), f\"unexpected recvfrom reply/addr: {t2} {seq2} {addr}\"
+s.close()
+print(\"  [PASS] Fake NETLINK_ROUTE recv(NULL) + recvfrom(&addr) sockaddr_nl verified\")
+"
+
 VROOT_FORCE_FAKE_NETLINK=1 setpriv --reuid=65534 --regid=65534 --clear-groups \
     /tmp/vroot -r /tmp/vr_test_rootfs -0 \
     -b /usr:/usr:ro -b /lib:/lib:ro -b /bin:/bin:ro \
