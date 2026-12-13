@@ -22,11 +22,39 @@ bool vr_is_l2s_target(const char *link_target) {
     return false;
 }
 
-static int inspect_l2s_chain(const char *link_target,
-                             char interm_host[VR_PATH_MAX],
-                             char backing_host[VR_PATH_MAX],
-                             char btarget_scratch[VR_PATH_MAX],
-                             uint32_t *nlink_out) {
+static uint32_t parse_l2s_suffix_nlink(const char *name, size_t len) {
+    if (len <= 5 || name[len - 5] != '.')
+        return 0;
+    const char *end = NULL;
+    long c = vr_parse_long(name + len - 4, 10, &end);
+    return (end && *end == '\0' && c >= 1) ? (uint32_t)c : 0;
+}
+
+static int read_interm_backing(const char *interm_host,
+                               char backing_host[VR_PATH_MAX],
+                               char btarget_scratch[VR_PATH_MAX],
+                               uint32_t *nlink_out) {
+    ssize_t rl = sys_readlinkat(AT_FDCWD, interm_host, btarget_scratch, VR_PATH_MAX - 1);
+    if (rl <= 0)
+        return -ENOENT;
+    btarget_scratch[rl] = '\0';
+
+    const char *slash = vr_strrchr(btarget_scratch, '/');
+    const char *bname = slash ? slash + 1 : btarget_scratch;
+    vr_snprintf(backing_host, VR_PATH_MAX, "%s/%s", g_cfg.l2s_dir, bname);
+
+    if (nlink_out) {
+        uint32_t c = parse_l2s_suffix_nlink(bname, vr_strlen(bname));
+        *nlink_out = c ? c : 1;
+    }
+    return 0;
+}
+
+int vr_l2s_resolve_target(const char *link_target,
+                          char interm_out[VR_PATH_MAX],
+                          char backing_out[VR_PATH_MAX],
+                          char scratch[VR_PATH_MAX],
+                          uint32_t *nlink_out) {
     const char *stem = NULL;
     for (const char *s = link_target; *s; s++) {
         if (vr_strncmp(s, "/.l2s/.l2s.", 11) == 0)
@@ -40,28 +68,8 @@ static int inspect_l2s_chain(const char *link_target,
     if (!stem)
         return -EINVAL;
 
-    vr_snprintf(interm_host, VR_PATH_MAX, "%s/%s", g_cfg.l2s_dir, stem);
-
-    ssize_t rl = sys_readlinkat(AT_FDCWD, interm_host, btarget_scratch, VR_PATH_MAX - 1);
-    if (rl <= 0)
-        return -ENOENT;
-    btarget_scratch[rl] = '\0';
-
-    const char *slash = vr_strrchr(btarget_scratch, '/');
-    const char *bname = slash ? slash + 1 : btarget_scratch;
-    vr_snprintf(backing_host, VR_PATH_MAX, "%s/%s", g_cfg.l2s_dir, bname);
-
-    size_t blen = vr_strlen(bname);
-    uint32_t count = 1;
-    if (blen > 5 && bname[blen - 5] == '.') {
-        const char *end = NULL;
-        long c = vr_parse_long(bname + blen - 4, 10, &end);
-        if (end && *end == '\0' && c >= 1)
-            count = (uint32_t)c;
-    }
-    if (nlink_out)
-        *nlink_out = count;
-    return 0;
+    vr_snprintf(interm_out, VR_PATH_MAX, "%s/%s", g_cfg.l2s_dir, stem);
+    return read_interm_backing(interm_out, backing_out, scratch, nlink_out);
 }
 
 /* nlink encoded in an l2s backing file name ("<l2s_dir>/<name>.NNNN"), or 0. */
@@ -69,12 +77,7 @@ static uint32_t l2s_backing_name_nlink(const char *host_path) {
     if (vr_strncmp(host_path, g_cfg.l2s_dir, g_cfg.l2s_len) != 0 ||
         host_path[g_cfg.l2s_len] != '/')
         return 0;
-    size_t hlen = vr_strlen(host_path);
-    if (hlen <= 5 || host_path[hlen - 5] != '.')
-        return 0;
-    const char *end = NULL;
-    long c = vr_parse_long(host_path + hlen - 4, 10, &end);
-    return (end && *end == '\0' && c >= 1) ? (uint32_t)c : 0;
+    return parse_l2s_suffix_nlink(host_path, vr_strlen(host_path));
 }
 
 /* Both fixups receive a no-follow stat of host_path, so only a symlink result can
@@ -100,7 +103,7 @@ int vr_l2s_stat_fixup(const char *host_path, struct vr_stat *st) {
     }
     lt[rl] = '\0';
     nlink = 1;
-    if (vr_is_l2s_target(lt) && inspect_l2s_chain(lt, interm, backing, scr, &nlink) == 0) {
+    if (vr_is_l2s_target(lt) && vr_l2s_resolve_target(lt, interm, backing, scr, &nlink) == 0) {
         if (sys_newfstatat(AT_FDCWD, backing, st, AT_SYMLINK_NOFOLLOW) == 0)
             st->st_nlink = nlink;
     }
@@ -131,7 +134,7 @@ int vr_l2s_statx_fixup(const char *host_path, unsigned int mask, struct vr_statx
     }
     lt[rl] = '\0';
     nlink = 1;
-    if (vr_is_l2s_target(lt) && inspect_l2s_chain(lt, interm, backing, scr, &nlink) == 0) {
+    if (vr_is_l2s_target(lt) && vr_l2s_resolve_target(lt, interm, backing, scr, &nlink) == 0) {
         if (VR_SYS5(__NR_statx, AT_FDCWD, backing, AT_SYMLINK_NOFOLLOW, mask | 0x7ffU, stx) == 0)
             stx->stx_nlink = nlink;
     }
@@ -171,7 +174,7 @@ long vr_l2s_linkat(const char *old_host, const char *new_host) {
         lt[rl] = '\0';
         if (vr_is_l2s_target(lt)) {
             uint32_t count = 1;
-            if (inspect_l2s_chain(lt, interm, old_backing, scr, &count) < 0) {
+            if (vr_l2s_resolve_target(lt, interm, old_backing, scr, &count) < 0) {
                 vr_spin_unlock_irqrestore(&g_l2s_lock, saved_mask);
                 vr_arena_release(ar);
                 return -ENOENT;
@@ -260,7 +263,7 @@ void vr_l2s_pre_unlink(const char *host_path, char saved_interm[VR_PATH_MAX]) {
     if (rl > 0) {
         ar->buf[0][rl] = '\0';
         if (vr_is_l2s_target(ar->buf[0]))
-            inspect_l2s_chain(ar->buf[0], saved_interm, ar->buf[1], ar->buf[2], NULL);
+            vr_l2s_resolve_target(ar->buf[0], saved_interm, ar->buf[1], ar->buf[2], NULL);
     }
     vr_arena_release(ar);
 }
@@ -273,22 +276,9 @@ void vr_l2s_post_unlink(const char saved_interm[VR_PATH_MAX]) {
         return;
 
     char *btarget = ar->buf[0], *old_backing = ar->buf[1], *new_backing = ar->buf[2], *scr = ar->buf[3];
+    uint32_t count = 1;
     vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_l2s_lock);
-    ssize_t rl = sys_readlinkat(AT_FDCWD, saved_interm, btarget, VR_PATH_MAX - 1);
-    if (rl > 0) {
-        btarget[rl] = '\0';
-        const char *slash = vr_strrchr(btarget, '/');
-        const char *bname = slash ? slash + 1 : btarget;
-        vr_snprintf(old_backing, VR_PATH_MAX, "%s/%s", g_cfg.l2s_dir, bname);
-
-        size_t blen = vr_strlen(bname);
-        uint32_t count = 1;
-        if (blen > 5 && bname[blen - 5] == '.') {
-            const char *end = NULL;
-            long c = vr_parse_long(bname + blen - 4, 10, &end);
-            if (end && *end == '\0' && c >= 1)
-                count = (uint32_t)c;
-        }
+    if (read_interm_backing(saved_interm, old_backing, btarget, &count) == 0) {
         if (count <= 1) {
             VR_SYS3(__NR_unlinkat, AT_FDCWD, saved_interm, 0);
             VR_SYS3(__NR_unlinkat, AT_FDCWD, old_backing, 0);

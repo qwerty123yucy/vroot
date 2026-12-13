@@ -32,7 +32,8 @@ static inline uintptr_t align_up(uintptr_t v, size_t a) {
 }
 
 static bool hits_vroot_image(uintptr_t lo, uintptr_t hi) {
-    uintptr_t vlo = (uintptr_t)__vr_image_start;
+    size_t pgsz = g_proc.page_size ? g_proc.page_size : 4096;
+    uintptr_t vlo = (uintptr_t)__vr_image_start - pgsz;
     uintptr_t vhi = (uintptr_t)__vr_image_end;
     return lo < vhi && hi > vlo;
 }

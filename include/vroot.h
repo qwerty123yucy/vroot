@@ -114,11 +114,17 @@ int  vr_translate_path(int dirfd, const char *guest_in, enum vr_resolve_mode mod
 int  vr_detranslate_path(const char *host_path, char out_guest[VR_PATH_MAX]);
 bool vr_guest_is_readonly(const char *guest_canon);
 bool vr_host_is_under_shm_or_tmp(const char *host_path);
+bool vr_is_virtual_dev_leaf(const char *name);
 long vr_retry_with_dac_override(const char *host_path, bool is_dir_op,
                                 long (*op)(const char *path, void *ctx), void *ctx);
 
 /* l2s.c */
 bool vr_is_l2s_target(const char *link_target);
+int  vr_l2s_resolve_target(const char *link_target,
+                           char interm_out[VR_PATH_MAX],
+                           char backing_out[VR_PATH_MAX],
+                           char scratch[VR_PATH_MAX],
+                           uint32_t *nlink_out);
 int  vr_l2s_stat_fixup(const char *host_path, struct vr_stat *st);
 int  vr_l2s_statx_fixup(const char *host_path, unsigned int mask, struct vr_statx *stx);
 long vr_l2s_linkat(const char *old_host, const char *new_host);

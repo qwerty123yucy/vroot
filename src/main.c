@@ -145,12 +145,15 @@ static int run_probe(void) {
     return (mfd >= 0) ? 0 : 1;
 }
 
-static bool probe_file_prot_exec_blocked(const char *dir_path) {
+static bool probe_file_prot_exec_dir(const char *dir_path, bool *blocked_out) {
+    if (!dir_path || dir_path[0] == '\0')
+        return false;
     struct vr_arena *ar = vr_arena_acquire();
     if (!ar)
         return false;
     char *p = ar->buf[0];
-    vr_snprintf(p, VR_PATH_MAX, "%s/.vr_xprobe.%d", dir_path, sys_getpid());
+    const char *base = (dir_path[0] == '/' && dir_path[1] == '\0') ? "" : dir_path;
+    vr_snprintf(p, VR_PATH_MAX, "%s/.vr_xprobe.%d", base, sys_getpid());
     long fd = sys_openat(AT_FDCWD, p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) {
         vr_arena_release(ar);
@@ -159,12 +162,34 @@ static bool probe_file_prot_exec_blocked(const char *dir_path) {
     VR_SYS3(__NR_unlinkat, AT_FDCWD, p, 0);
     char zero = 0;
     sys_write((int)fd, &zero, 1);
-    void *m = sys_mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, (int)fd, 0);
+    size_t pgsz = g_proc.page_size ? g_proc.page_size : 4096;
+    void *m = sys_mmap(NULL, pgsz, PROT_READ | PROT_EXEC, MAP_PRIVATE, (int)fd, 0);
     sys_close((int)fd);
     vr_arena_release(ar);
-    if (vr_mmap_failed(m))
-        return ((long)m == -EACCES || (long)m == -EPERM);
-    sys_munmap(m, 4096);
+    if (vr_mmap_failed(m)) {
+        *blocked_out = ((long)m == -EACCES || (long)m == -EPERM);
+        return true;
+    }
+    sys_munmap(m, pgsz);
+    *blocked_out = false;
+    return true;
+}
+
+static bool detect_anon_exec_fallback(void) {
+    bool blocked = false;
+    if (probe_file_prot_exec_dir(g_cfg.rootfs, &blocked))
+        return blocked;
+    struct vr_arena *ar = vr_arena_acquire();
+    if (ar) {
+        vr_snprintf(ar->buf[0], VR_PATH_MAX, "%s/tmp",
+                    g_cfg.rootfs_len == 1 ? "" : g_cfg.rootfs);
+        bool ok = probe_file_prot_exec_dir(ar->buf[0], &blocked);
+        vr_arena_release(ar);
+        if (ok)
+            return blocked;
+    }
+    if (probe_file_prot_exec_dir(g_cfg.shm_host, &blocked))
+        return blocked;
     return false;
 }
 
@@ -203,21 +228,6 @@ static bool is_host_android_ld_env(const char *kv) {
             return true;
     }
     return false;
-}
-
-/* Pin active processes to performance/mid cores on big.LITTLE Android SoCs if >4 cores */
-static void tune_cpu_affinity(void) {
-    uint64_t mask = 0;
-    if (VR_SYS3(__NR_sched_getaffinity, 0, sizeof(mask), &mask) < 0)
-        return;
-    int ncpus = 0;
-    for (int i = 0; i < 64; i++) {
-        if (mask & (1ULL << i))
-            ncpus++;
-    }
-    /* Leave full mask intact so all cores can execute in-process guest threads;
-     * unlike ptrace, vroot has zero cross-process wakeup ping-pong! */
-    (void)ncpus;
 }
 
 static pid_t read_proc_ppid(int pid, char buf[512]) {
@@ -522,8 +532,19 @@ int vr_main(uintptr_t *raw_sp) {
     }
 
     /* Initialize child runtime state */
+    size_t page_size = 4096;
+    {
+        int envc = 0;
+        while (envp[envc])
+            envc++;
+        uintptr_t *auxv = (uintptr_t *)&envp[envc + 1];
+        for (int i = 0; auxv[i] != AT_NULL; i += 2) {
+            if (auxv[i] == AT_PAGESZ && auxv[i + 1] != 0)
+                page_size = (size_t)auxv[i + 1];
+        }
+    }
     g_proc.init_pid  = sys_getpid();
-    g_proc.page_size = 4096;
+    g_proc.page_size = page_size;
     vr_proc_arm_dontfork();
     g_proc.cred = (struct vr_cred){
         .ruid = fake_uid, .euid = fake_uid, .suid = fake_uid, .fsuid = fake_uid,
@@ -532,7 +553,6 @@ int vr_main(uintptr_t *raw_sp) {
         .keep_caps = false,
     };
 
-    tune_cpu_affinity();
     vr_vfs_init();
     vr_netlink_init();
 
@@ -557,10 +577,10 @@ int vr_main(uintptr_t *raw_sp) {
         vr_arena_release(ar);
     }
 
-    /* Auto-enable anonymous PROT_EXEC fallback only if host SELinux blocks
-     * file-backed mmap(PROT_EXEC) on app_data_file (zero overhead today). */
-    if (!g_cfg.anon_exec_fallback && g_cfg.shm_host[0] != '\0')
-        g_cfg.anon_exec_fallback = probe_file_prot_exec_blocked(g_cfg.shm_host);
+    /* Auto-enable anonymous PROT_EXEC fallback only if host blocks file-backed
+     * mmap(PROT_EXEC) on the guest rootfs mount. */
+    if (!g_cfg.anon_exec_fallback)
+        g_cfg.anon_exec_fallback = detect_anon_exec_fallback();
 
     /* Install SIGSYS handler & single container-wide Seccomp-BPF filter */
     if (vr_install_sigsys_handler() < 0) {

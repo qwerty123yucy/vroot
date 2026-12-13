@@ -115,6 +115,26 @@ static void dircache_insert(const char *guest, size_t glen, const char *host, si
     vr_spin_unlock(&g_dircache_wlock);
 }
 
+bool vr_is_virtual_dev_leaf(const char *name) {
+    if (!name)
+        return false;
+    switch (name[0]) {
+    case 'c': return vr_strcmp(name, "console") == 0;
+    case 'f': return vr_strcmp(name, "fd") == 0 || vr_strcmp(name, "full") == 0;
+    case 'n': return vr_strcmp(name, "null") == 0;
+    case 'p': return vr_strcmp(name, "ptmx") == 0 || vr_strcmp(name, "pts") == 0;
+    case 'r': return vr_strcmp(name, "random") == 0;
+    case 's': return vr_strcmp(name, "shm") == 0 ||
+                     vr_strcmp(name, "stdin") == 0 ||
+                     vr_strcmp(name, "stdout") == 0 ||
+                     vr_strcmp(name, "stderr") == 0;
+    case 't': return vr_strcmp(name, "tty") == 0;
+    case 'u': return vr_strcmp(name, "urandom") == 0;
+    case 'z': return vr_strcmp(name, "zero") == 0;
+    default:  return false;
+    }
+}
+
 static int map_guest_to_host(const char *guest, char host[VR_PATH_MAX]) {
     size_t glen = vr_strlen(guest);
 
@@ -299,32 +319,14 @@ static int get_base_guest(int dirfd, char base_guest[VR_PATH_MAX], char scratch_
 
 static int resolve_l2s_backing(const char *l2s_target, char host_out[VR_PATH_MAX],
                                char interm_buf[VR_PATH_MAX], char link_buf[VR_PATH_MAX]) {
-    const char *marker = "/.l2s/.l2s.";
-    const char *p = NULL;
-    for (const char *s = l2s_target; *s; s++) {
-        if (vr_strncmp(s, marker, 11) == 0)
-            p = s + 6;
-    }
-    if (!p && vr_strncmp(l2s_target, ".l2s.", 5) == 0)
-        p = l2s_target;
-    if (!p && g_cfg.l2s_len > 0 &&
-        vr_strncmp(l2s_target, g_cfg.l2s_dir, g_cfg.l2s_len) == 0 &&
-        l2s_target[g_cfg.l2s_len] == '/')
-        p = l2s_target + g_cfg.l2s_len + 1;
-    if (!p)
-        return -EINVAL;
-
-    vr_snprintf(interm_buf, VR_PATH_MAX, "%s/%s", g_cfg.l2s_dir, p);
-    ssize_t rl = sys_readlinkat(AT_FDCWD, interm_buf, link_buf, VR_PATH_MAX - 1);
-    if (rl > 0) {
-        link_buf[rl] = '\0';
-        const char *slash = vr_strrchr(link_buf, '/');
-        const char *bname = slash ? slash + 1 : link_buf;
-        vr_snprintf(host_out, VR_PATH_MAX, "%s/%s", g_cfg.l2s_dir, bname);
+    interm_buf[0] = '\0';
+    if (vr_l2s_resolve_target(l2s_target, interm_buf, host_out, link_buf, NULL) == 0)
+        return 0;
+    if (interm_buf[0] != '\0') {
+        vr_strlcpy(host_out, interm_buf, VR_PATH_MAX);
         return 0;
     }
-    vr_strlcpy(host_out, interm_buf, VR_PATH_MAX);
-    return 0;
+    return -EINVAL;
 }
 
 static bool is_simple_clean_path(const char *s, size_t *len_out, size_t *last_slash_out) {

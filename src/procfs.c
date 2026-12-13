@@ -118,14 +118,89 @@ static int count_online_cpus(void) {
     return n > 0 ? n : 1;
 }
 
+enum vr_proc_node {
+    VR_PROC_NONE = 0,
+    VR_PROC_VERSION,
+    VR_PROC_MOUNTS,
+    VR_PROC_MOUNTINFO,
+    VR_PROC_UPTIME,
+    VR_PROC_LOADAVG,
+    VR_PROC_STAT,
+    VR_PROC_VMSTAT,
+    VR_PROC_CAP_LAST_CAP,
+    VR_PROC_OVERFLOW_ID,
+    VR_PROC_INOTIFY_MAX_WATCHES,
+};
+
+static enum vr_proc_node classify_proc_node(const char *guest_canon) {
+    if (!guest_canon || vr_strncmp(guest_canon, "/proc/", 6) != 0)
+        return VR_PROC_NONE;
+    if (vr_strcmp(guest_canon, "/proc/version") == 0)
+        return VR_PROC_VERSION;
+    if (vr_strcmp(guest_canon, "/proc/mounts") == 0 ||
+        vr_strcmp(guest_canon, "/proc/self/mounts") == 0)
+        return VR_PROC_MOUNTS;
+    if (vr_strcmp(guest_canon, "/proc/self/mountinfo") == 0)
+        return VR_PROC_MOUNTINFO;
+    if (vr_strcmp(guest_canon, "/proc/uptime") == 0)
+        return VR_PROC_UPTIME;
+    if (vr_strcmp(guest_canon, "/proc/loadavg") == 0)
+        return VR_PROC_LOADAVG;
+    if (vr_strcmp(guest_canon, "/proc/stat") == 0)
+        return VR_PROC_STAT;
+    if (vr_strcmp(guest_canon, "/proc/vmstat") == 0)
+        return VR_PROC_VMSTAT;
+    if (vr_strcmp(guest_canon, "/proc/sys/kernel/cap_last_cap") == 0)
+        return VR_PROC_CAP_LAST_CAP;
+    if (vr_strcmp(guest_canon, "/proc/sys/kernel/overflowuid") == 0 ||
+        vr_strcmp(guest_canon, "/proc/sys/kernel/overflowgid") == 0)
+        return VR_PROC_OVERFLOW_ID;
+    if (vr_strcmp(guest_canon, "/proc/sys/fs/inotify/max_user_watches") == 0)
+        return VR_PROC_INOTIFY_MAX_WATCHES;
+
+    char self_prefix[32];
+    int sp_len = vr_snprintf(self_prefix, sizeof(self_prefix), "/proc/%d/", sys_getpid());
+    if (sp_len > 0 && vr_strncmp(guest_canon, self_prefix, (size_t)sp_len) == 0) {
+        const char *sub = guest_canon + sp_len;
+        if (vr_strcmp(sub, "mounts") == 0)
+            return VR_PROC_MOUNTS;
+        if (vr_strcmp(sub, "mountinfo") == 0)
+            return VR_PROC_MOUNTINFO;
+    }
+    return VR_PROC_NONE;
+}
+
 /* Returns 1 if intercepted (*out_fd set or negative errno), 0 if normal open should proceed */
 int vr_proc_open_intercept(const char *guest_canon, int flags, int *out_fd) {
-    if (!g_cfg.enable_proc)
+    if (!g_cfg.enable_proc || (flags & O_ACCMODE) != O_RDONLY)
         return 0;
-    if ((flags & O_ACCMODE) != O_RDONLY)
+    enum vr_proc_node node = classify_proc_node(guest_canon);
+    if (node == VR_PROC_NONE || has_explicit_bind(guest_canon))
         return 0;
-    if (has_explicit_bind(guest_canon))
-        return 0;
+
+    if (node != VR_PROC_VERSION && node != VR_PROC_MOUNTS && node != VR_PROC_MOUNTINFO) {
+        /* For Android-restricted host /proc files, try real host open first! */
+        long real_fd = sys_openat(AT_FDCWD, guest_canon, flags, 0);
+        if (real_fd >= 0) {
+            *out_fd = (int)real_fd;
+            return 1;
+        }
+        if (real_fd != -EACCES && real_fd != -ENOENT)
+            return 0;
+    }
+
+    if (node == VR_PROC_CAP_LAST_CAP) {
+        *out_fd = make_memfd_text("cap_last_cap", "40\n", 3);
+        return 1;
+    }
+    if (node == VR_PROC_OVERFLOW_ID) {
+        *out_fd = make_memfd_text("overflowid", "65534\n", 6);
+        return 1;
+    }
+    if (node == VR_PROC_INOTIFY_MAX_WATCHES) {
+        *out_fd = make_memfd_text("inotify_watches", "524288\n", 7);
+        return 1;
+    }
 
     struct vr_arena *ar = vr_arena_acquire();
     if (!ar)
@@ -134,8 +209,7 @@ int vr_proc_open_intercept(const char *guest_canon, int flags, int *out_fd) {
     const size_t text_sz = VR_PATH_MAX;
     int n = 0;
 
-    /* 1. Always synthesize /proc/version to match spoofed uname_release */
-    if (vr_strcmp(guest_canon, "/proc/version") == 0) {
+    if (node == VR_PROC_VERSION) {
         n = vr_snprintf(text, text_sz,
                         "Linux version %s (vroot@android) (gcc (Debian 13) 14.2.0) #1 SMP PREEMPT\n",
                         g_cfg.uname_release);
@@ -144,14 +218,7 @@ int vr_proc_open_intercept(const char *guest_canon, int flags, int *out_fd) {
         return 1;
     }
 
-    /* 2. Synthesize clean /proc/mounts, /proc/self/mounts, /proc/self/mountinfo */
-    char self_mounts[48], self_minfo[48];
-    vr_snprintf(self_mounts, sizeof(self_mounts), "/proc/%d/mounts", sys_getpid());
-    vr_snprintf(self_minfo, sizeof(self_minfo), "/proc/%d/mountinfo", sys_getpid());
-
-    if (vr_strcmp(guest_canon, "/proc/mounts") == 0 ||
-        vr_strcmp(guest_canon, "/proc/self/mounts") == 0 ||
-        vr_strcmp(guest_canon, self_mounts) == 0) {
+    if (node == VR_PROC_MOUNTS) {
         n = vr_snprintf(text, text_sz,
                         "rootfs / ext4 rw,relatime 0 0\n"
                         "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
@@ -165,8 +232,7 @@ int vr_proc_open_intercept(const char *guest_canon, int flags, int *out_fd) {
         return 1;
     }
 
-    if (vr_strcmp(guest_canon, "/proc/self/mountinfo") == 0 ||
-        vr_strcmp(guest_canon, self_minfo) == 0) {
+    if (node == VR_PROC_MOUNTINFO) {
         n = vr_snprintf(text, text_sz,
                         "20 1 0:2 / / rw,relatime - ext4 rootfs rw\n"
                         "21 20 0:3 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n"
@@ -178,23 +244,11 @@ int vr_proc_open_intercept(const char *guest_canon, int flags, int *out_fd) {
         return 1;
     }
 
-    /* 3. For Android-restricted host /proc files, try real host open first! */
-    long real_fd = sys_openat(AT_FDCWD, guest_canon, flags, 0);
-    if (real_fd >= 0) {
-        *out_fd = (int)real_fd;
-        vr_arena_release(ar);
-        return 1;
-    }
-    if (real_fd != -EACCES && real_fd != -ENOENT) {
-        vr_arena_release(ar);
-        return 0;
-    }
-
     struct vr_sysinfo si;
     memset(&si, 0, sizeof(si));
     VR_SYS1(__NR_sysinfo, &si);
 
-    if (vr_strcmp(guest_canon, "/proc/uptime") == 0) {
+    if (node == VR_PROC_UPTIME) {
         n = vr_snprintf(text, text_sz, "%ld.00 %ld.00\n",
                         (long)si.uptime, (long)si.uptime);
         *out_fd = make_memfd_text("proc_uptime", text, (size_t)n);
@@ -202,7 +256,7 @@ int vr_proc_open_intercept(const char *guest_canon, int flags, int *out_fd) {
         return 1;
     }
 
-    if (vr_strcmp(guest_canon, "/proc/loadavg") == 0) {
+    if (node == VR_PROC_LOADAVG) {
         unsigned long l0 = si.loads[0] >> 16;
         unsigned long l1 = si.loads[1] >> 16;
         unsigned long l2 = si.loads[2] >> 16;
@@ -213,7 +267,7 @@ int vr_proc_open_intercept(const char *guest_canon, int flags, int *out_fd) {
         return 1;
     }
 
-    if (vr_strcmp(guest_canon, "/proc/stat") == 0) {
+    if (node == VR_PROC_STAT) {
         int ncpus = count_online_cpus();
         uint64_t ticks = (uint64_t)(si.uptime > 0 ? si.uptime : 1) * 100ULL;
         int pos = vr_snprintf(text, text_sz,
@@ -232,7 +286,7 @@ int vr_proc_open_intercept(const char *guest_canon, int flags, int *out_fd) {
         return 1;
     }
 
-    if (vr_strcmp(guest_canon, "/proc/vmstat") == 0) {
+    if (node == VR_PROC_VMSTAT) {
         uint64_t unit = si.mem_unit ? si.mem_unit : 1;
         uint64_t free_pg = (si.freeram * unit) / 4096ULL;
         n = vr_snprintf(text, text_sz,
@@ -244,44 +298,17 @@ int vr_proc_open_intercept(const char *guest_canon, int flags, int *out_fd) {
     }
 
     vr_arena_release(ar);
-    if (vr_strcmp(guest_canon, "/proc/sys/kernel/cap_last_cap") == 0) {
-        *out_fd = make_memfd_text("cap_last_cap", "40\n", 3);
-        return 1;
-    }
-    if (vr_strcmp(guest_canon, "/proc/sys/kernel/overflowuid") == 0 ||
-        vr_strcmp(guest_canon, "/proc/sys/kernel/overflowgid") == 0) {
-        *out_fd = make_memfd_text("overflowid", "65534\n", 6);
-        return 1;
-    }
-    if (vr_strcmp(guest_canon, "/proc/sys/fs/inotify/max_user_watches") == 0) {
-        *out_fd = make_memfd_text("inotify_watches", "524288\n", 7);
-        return 1;
-    }
-
     return 0;
 }
 
 bool vr_proc_stat_intercept(const char *guest_canon, struct vr_stat *st) {
-    if (!g_cfg.enable_proc || has_explicit_bind(guest_canon))
+    if (!g_cfg.enable_proc || classify_proc_node(guest_canon) == VR_PROC_NONE || has_explicit_bind(guest_canon))
         return false;
-    if (vr_strcmp(guest_canon, "/proc/version") == 0 ||
-        vr_strcmp(guest_canon, "/proc/uptime") == 0 ||
-        vr_strcmp(guest_canon, "/proc/loadavg") == 0 ||
-        vr_strcmp(guest_canon, "/proc/stat") == 0 ||
-        vr_strcmp(guest_canon, "/proc/vmstat") == 0 ||
-        vr_strcmp(guest_canon, "/proc/mounts") == 0 ||
-        vr_strcmp(guest_canon, "/proc/self/mounts") == 0 ||
-        vr_strcmp(guest_canon, "/proc/self/mountinfo") == 0 ||
-        vr_strcmp(guest_canon, "/proc/sys/kernel/cap_last_cap") == 0 ||
-        vr_strcmp(guest_canon, "/proc/sys/kernel/overflowuid") == 0 ||
-        vr_strcmp(guest_canon, "/proc/sys/kernel/overflowgid") == 0) {
-        memset(st, 0, sizeof(*st));
-        st->st_dev     = 4;
-        st->st_ino     = vr_hash_bytes(guest_canon, vr_strlen(guest_canon)) | 1ULL;
-        st->st_mode    = S_IFREG | 0444;
-        st->st_nlink   = 1;
-        st->st_blksize = 4096;
-        return true;
-    }
-    return false;
+    memset(st, 0, sizeof(*st));
+    st->st_dev     = 4;
+    st->st_ino     = vr_hash_bytes(guest_canon, vr_strlen(guest_canon)) | 1ULL;
+    st->st_mode    = S_IFREG | 0444;
+    st->st_nlink   = 1;
+    st->st_blksize = 4096;
+    return true;
 }

@@ -13,8 +13,18 @@ static struct vfork_cred_slot g_vf_creds[16];
 
 void vr_proc_arm_dontfork(void) {
     size_t pgsz = g_proc.page_size ? g_proc.page_size : 4096;
-    void *p = sys_mmap(NULL, pgsz, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p != MAP_FAILED) {
+    void *target = (void *)((uintptr_t)__vr_image_start - pgsz);
+    void *p = sys_mmap(target, pgsz, PROT_READ,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == (void *)(intptr_t)-EEXIST) {
+        p = target;
+    } else if (vr_mmap_failed(p)) {
+        p = sys_mmap(target, pgsz, PROT_READ,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (vr_mmap_failed(p))
+            p = sys_mmap(NULL, pgsz, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+    if (!vr_mmap_failed(p)) {
         VR_SYS3(__NR_madvise, p, pgsz, MADV_DONTFORK);
         g_proc.dontfork_page = p;
     }
@@ -137,6 +147,8 @@ static bool is_plain_leaf_name(const char *s) {
             return false;
     }
     if (vr_strcmp(s, "proc") == 0 || vr_strcmp(s, "dev") == 0 || vr_strcmp(s, "sys") == 0)
+        return false;
+    if (g_cfg.enable_dev && vr_is_virtual_dev_leaf(s))
         return false;
     for (uint16_t i = 0; i < g_cfg.nbinds; i++) {
         const char *slash = vr_strrchr(g_cfg.binds[i].guest, '/');
@@ -416,40 +428,52 @@ struct long_unix_slot {
 static struct long_unix_slot g_long_unix[16];
 static vr_spinlock_t         g_long_unix_lock;
 
-static void record_long_unix_fd(int fd, const char *gpath) {
+static void record_long_unix_fd(int fd, const char *guest_canon) {
     vr_sigset_t saved_mask = vr_spin_lock_irqsave(&g_long_unix_lock);
-    int slot = 0;
+    int slot = -1;
+    int stale_slot = -1;
+    struct vr_stat st;
     for (int i = 0; i < 16; i++) {
-        if (g_long_unix[i].fd == fd || g_long_unix[i].fd <= 0) {
+        if (g_long_unix[i].fd == fd) {
             slot = i;
             break;
         }
+        if (g_long_unix[i].fd <= 0) {
+            if (stale_slot < 0)
+                stale_slot = i;
+        } else if (sys_fstat(g_long_unix[i].fd, &st) < 0 || !S_ISSOCK(st.st_mode)) {
+            g_long_unix[i].fd = 0;
+            g_long_unix[i].guest_path[0] = '\0';
+            if (stale_slot < 0)
+                stale_slot = i;
+        }
     }
+    if (slot < 0)
+        slot = (stale_slot >= 0) ? stale_slot : 0;
     g_long_unix[slot].fd = fd;
-    vr_strlcpy(g_long_unix[slot].guest_path, gpath, sizeof(g_long_unix[slot].guest_path));
+    vr_strlcpy(g_long_unix[slot].guest_path, guest_canon, sizeof(g_long_unix[slot].guest_path));
     vr_spin_unlock_irqrestore(&g_long_unix_lock, saved_mask);
 }
 
-/* Unified AF_UNIX sun_path translator for bind, connect, and sendto
- * (with /proc/self/fd/<dirfd>/<leaf> long-path support > 108 bytes). */
-static long handle_unix_sockaddr_call(long nr, int sockfd, const void *addr, socklen_t addrlen,
-                                      long s_buf, long s_len, long s_flags) {
-    if (nr == __NR_bind && vr_netlink_is_fake(sockfd))
-        return vr_netlink_bind(sockfd, addr, addrlen);
-
-    if (!addr || addrlen <= sizeof(uint16_t) || *(const uint16_t *)addr != AF_UNIX) {
-        if (nr == __NR_sendto)
-            return VR_SYS6(__NR_sendto, sockfd, s_buf, s_len, s_flags, addr, addrlen);
-        return VR_SYS3(nr, sockfd, addr, addrlen);
-    }
+/* Prepare a translated filesystem AF_UNIX sockaddr (with /proc/self/fd/<dirfd>/<leaf>
+ * fallback when host_path >= 108 bytes).
+ * Returns:
+ *   0 : non-filesystem or non-AF_UNIX address (caller passes raw addr through)
+ *   1 : translated into *un_out / *out_len (*out_dfd >= 0 if temporary O_PATH dirfd opened)
+ *  <0 : negative errno
+ */
+static int prepare_unix_sockaddr(const void *addr, socklen_t addrlen, bool is_bind,
+                                 struct vr_sockaddr_un *un_out, socklen_t *out_len,
+                                 int *out_dfd, char saved_gcanon[108]) {
+    *out_dfd = -1;
+    if (!addr || addrlen <= offsetof(struct vr_sockaddr_un, sun_path) ||
+        *(const uint16_t *)addr != AF_UNIX)
+        return 0;
 
     const struct vr_sockaddr_un *un_in = (const struct vr_sockaddr_un *)addr;
     size_t max_path = addrlen - offsetof(struct vr_sockaddr_un, sun_path);
-    if (max_path == 0 || un_in->sun_path[0] == '\0') {
-        if (nr == __NR_sendto)
-            return VR_SYS6(__NR_sendto, sockfd, s_buf, s_len, s_flags, addr, addrlen);
-        return VR_SYS3(nr, sockfd, addr, addrlen);
-    }
+    if (max_path == 0 || un_in->sun_path[0] == '\0')
+        return 0;
 
     char gpath[128];
     size_t glen = vr_strnlen(un_in->sun_path, max_path < 108 ? max_path : 108);
@@ -463,31 +487,29 @@ static long handle_unix_sockaddr_call(long nr, int sockfd, const void *addr, soc
     char *parent      = ar->buf[1];
     char *guest_canon = ar->buf[2];
 
-    enum vr_resolve_mode rmode = (nr == __NR_bind) ? VR_RES_CREATE : VR_RES_FOLLOW;
+    enum vr_resolve_mode rmode = is_bind ? VR_RES_CREATE : VR_RES_FOLLOW;
     int rc = vr_translate_path(AT_FDCWD, gpath, rmode, host_path, guest_canon);
     if (rc < 0) {
         vr_arena_release(ar);
         return rc;
     }
-    if (nr == __NR_bind && vr_guest_is_readonly(guest_canon)) {
+    if (is_bind && vr_guest_is_readonly(guest_canon)) {
         vr_arena_release(ar);
         return -EROFS;
     }
+    if (saved_gcanon)
+        vr_strlcpy(saved_gcanon, guest_canon, 108);
 
-    struct vr_sockaddr_un un_out;
-    memset(&un_out, 0, sizeof(un_out));
-    un_out.sun_family = AF_UNIX;
+    memset(un_out, 0, sizeof(*un_out));
+    un_out->sun_family = AF_UNIX;
 
     size_t hlen = vr_strlen(host_path);
-    long dfd = -1;
-    socklen_t new_len = 0;
-
-    if (hlen < sizeof(un_out.sun_path)) {
-        memcpy(un_out.sun_path, host_path, hlen + 1);
-        new_len = (socklen_t)(offsetof(struct vr_sockaddr_un, sun_path) + hlen + 1);
+    if (hlen < sizeof(un_out->sun_path)) {
+        memcpy(un_out->sun_path, host_path, hlen + 1);
+        *out_len = (socklen_t)(offsetof(struct vr_sockaddr_un, sun_path) + hlen + 1);
     } else {
-        /* Host path exceeds 107-byte sun_path limit (common under /data/data/com.termux/...):
-         * open parent directory with O_PATH and address via /proc/self/fd/<dfd>/<leaf>! */
+        /* Host path exceeds 107-byte sun_path limit (common under /data/user/0/...):
+         * open parent directory with O_PATH and address via /proc/self/fd/<dfd>/<leaf>. */
         vr_strlcpy(parent, host_path, VR_PATH_MAX);
         char *slash = vr_strrchr(parent, '/');
         if (!slash || slash == parent) {
@@ -497,31 +519,57 @@ static long handle_unix_sockaddr_call(long nr, int sockfd, const void *addr, soc
         *slash = '\0';
         const char *leaf = slash + 1;
 
-        dfd = sys_openat(AT_FDCWD, parent, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+        long dfd = sys_openat(AT_FDCWD, parent, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
         if (dfd < 0) {
             vr_arena_release(ar);
-            return dfd;
+            return (int)dfd;
         }
-        int flen = vr_snprintf(un_out.sun_path, sizeof(un_out.sun_path),
+        int flen = vr_snprintf(un_out->sun_path, sizeof(un_out->sun_path),
                                "/proc/self/fd/%d/%s", (int)dfd, leaf);
-        if (flen < 0 || (size_t)flen >= sizeof(un_out.sun_path)) {
+        if (flen < 0 || (size_t)flen >= sizeof(un_out->sun_path)) {
             sys_close((int)dfd);
             vr_arena_release(ar);
             return -ENAMETOOLONG;
         }
-        new_len = (socklen_t)(offsetof(struct vr_sockaddr_un, sun_path) + (size_t)flen + 1);
+        *out_dfd = (int)dfd;
+        *out_len = (socklen_t)(offsetof(struct vr_sockaddr_un, sun_path) + (size_t)flen + 1);
     }
 
-    /* Release arena BEFORE potentially blocking connect/sendto syscall */
+    /* Release arena BEFORE potentially blocking connect/sendto/sendmsg syscall */
     vr_arena_release(ar);
+    return 1;
+}
+
+/* Unified AF_UNIX sun_path translator for bind, connect, and sendto. */
+static long handle_unix_sockaddr_call(long nr, int sockfd, const void *addr, socklen_t addrlen,
+                                      long s_buf, long s_len, long s_flags) {
+    if (nr == __NR_bind && vr_netlink_is_fake(sockfd))
+        return vr_netlink_bind(sockfd, addr, addrlen);
+
+    struct vr_sockaddr_un un_out;
+    socklen_t new_len = 0;
+    int dfd = -1;
+    char saved_gcanon[108];
+    saved_gcanon[0] = '\0';
+
+    int pr = prepare_unix_sockaddr(addr, addrlen, nr == __NR_bind,
+                                   &un_out, &new_len, &dfd,
+                                   nr == __NR_bind ? saved_gcanon : NULL);
+    if (pr < 0)
+        return pr;
+    if (pr == 0) {
+        if (nr == __NR_sendto)
+            return VR_SYS6(__NR_sendto, sockfd, s_buf, s_len, s_flags, addr, addrlen);
+        return VR_SYS3(nr, sockfd, addr, addrlen);
+    }
 
     long ret = (nr == __NR_sendto)
         ? VR_SYS6(__NR_sendto, sockfd, s_buf, s_len, s_flags, &un_out, new_len)
         : VR_SYS3(nr, sockfd, &un_out, new_len);
     if (dfd >= 0) {
-        sys_close((int)dfd);
+        sys_close(dfd);
         if (ret == 0 && nr == __NR_bind)
-            record_long_unix_fd(sockfd, gpath);
+            record_long_unix_fd(sockfd, saved_gcanon);
     }
     return ret;
 }
@@ -1034,8 +1082,15 @@ static long dispatch_path_misc(int nr, long a0, long a1, long a2, long a3, long 
         if (vr_guest_is_readonly(gcanon) || vr_guest_is_readonly(gcanon2)) OUT(-EROFS);
 
         aux[0] = '\0';
-        if (!(rflags & (RENAME_NOREPLACE | RENAME_EXCHANGE)) && vr_strcmp(host1, host2) != 0)
+        if (g_cfg.enable_l2s && !(rflags & (RENAME_NOREPLACE | RENAME_EXCHANGE))) {
+            char *src_interm = ar->buf[5];
+            vr_l2s_pre_unlink(host1, src_interm);
             vr_l2s_pre_unlink(host2, aux);
+            if (src_interm[0] != '\0' && vr_strcmp(src_interm, aux) == 0)
+                OUT(0);
+            if (vr_strcmp(host1, host2) == 0)
+                aux[0] = '\0';
+        }
 
         long r = (nr == __NR_renameat2)
             ? VR_SYS5(__NR_renameat2, AT_FDCWD, host1, AT_FDCWD, host2, rflags)
@@ -1345,59 +1400,25 @@ static long dispatch_syscall(int nr, long a0, long a1, long a2, long a3, long a4
         if (vr_netlink_is_fake((int)a0))
             return vr_netlink_sendmsg((int)a0, (const struct vr_msghdr *)a1, (int)a2);
         const struct vr_msghdr *m = (const struct vr_msghdr *)a1;
-        if (!m || !m->msg_name || m->msg_namelen <= sizeof(uint16_t) ||
-            *(const uint16_t *)m->msg_name != AF_UNIX)
+        if (!m)
             return VR_SYS3(__NR_sendmsg, a0, a1, a2);
-        const struct vr_sockaddr_un *un_in = (const struct vr_sockaddr_un *)m->msg_name;
-        if (un_in->sun_path[0] == '\0')
-            return VR_SYS3(__NR_sendmsg, a0, a1, a2);
-
-        size_t max_p = m->msg_namelen - offsetof(struct vr_sockaddr_un, sun_path);
-        char gpath[128];
-        size_t glen = vr_strnlen(un_in->sun_path, max_p < 108 ? max_p : 108);
-        memcpy(gpath, un_in->sun_path, glen);
-        gpath[glen] = '\0';
-
-        struct vr_arena *ar = vr_arena_acquire();
-        if (!ar) return -ENOMEM;
-        char *host1  = ar->buf[0];
-        char *parent = ar->buf[1];
-        int rc = vr_translate_path(AT_FDCWD, gpath, VR_RES_FOLLOW, host1, NULL);
-        if (rc < 0) {
-            vr_arena_release(ar);
-            return rc;
-        }
 
         struct vr_sockaddr_un un_out;
-        memset(&un_out, 0, sizeof(un_out));
-        un_out.sun_family = AF_UNIX;
-        size_t hlen = vr_strlen(host1);
-        long dfd = -1;
-        if (hlen < sizeof(un_out.sun_path)) {
-            memcpy(un_out.sun_path, host1, hlen + 1);
-        } else {
-            vr_strlcpy(parent, host1, VR_PATH_MAX);
-            char *slash = vr_strrchr(parent, '/');
-            if (!slash || slash == parent) {
-                vr_arena_release(ar);
-                return -ENAMETOOLONG;
-            }
-            *slash = '\0';
-            dfd = sys_openat(AT_FDCWD, parent, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
-            if (dfd < 0) {
-                vr_arena_release(ar);
-                return dfd;
-            }
-            hlen = (size_t)vr_snprintf(un_out.sun_path, sizeof(un_out.sun_path),
-                                       "/proc/self/fd/%d/%s", (int)dfd, slash + 1);
-        }
-        vr_arena_release(ar);
+        socklen_t new_len = 0;
+        int dfd = -1;
+        int pr = prepare_unix_sockaddr(m->msg_name, m->msg_namelen, false,
+                                       &un_out, &new_len, &dfd, NULL);
+        if (pr < 0)
+            return pr;
+        if (pr == 0)
+            return VR_SYS3(__NR_sendmsg, a0, a1, a2);
 
         struct vr_msghdr mcopy = *m;
         mcopy.msg_name    = &un_out;
-        mcopy.msg_namelen = (socklen_t)(offsetof(struct vr_sockaddr_un, sun_path) + hlen + 1);
+        mcopy.msg_namelen = new_len;
         long ret = VR_SYS3(__NR_sendmsg, a0, &mcopy, a2);
-        if (dfd >= 0) sys_close((int)dfd);
+        if (dfd >= 0)
+            sys_close(dfd);
         return ret;
     }
 

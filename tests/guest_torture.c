@@ -21,6 +21,7 @@
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 
 extern char **environ;
@@ -114,6 +115,23 @@ static void test_vfs_and_proc(void) {
     CHECK(strstr(buf, "vroot") != NULL, "/proc/version=%s", buf);
     read_text("/proc/self/mounts", buf, sizeof(buf));
     CHECK(strstr(buf, "rootfs / ") != NULL, "/proc/self/mounts=%s", buf);
+    struct stat pminfo_st;
+    CHECK(stat("/proc/self/mountinfo", &pminfo_st) == 0 && S_ISREG(pminfo_st.st_mode),
+          "stat(/proc/self/mountinfo) failed");
+    read_text("/proc/self/mountinfo", buf, sizeof(buf));
+    CHECK(strstr(buf, " / / ") != NULL, "/proc/self/mountinfo=%s", buf);
+
+    /* dirfd + plain_leaf fstatat under /dev MUST resolve virtualized /dev nodes */
+    int dev_dfd = open("/dev", O_RDONLY | O_DIRECTORY);
+    CHECK(dev_dfd >= 0, "open(/dev, O_DIRECTORY)");
+    struct stat dev_direct_st, dev_rel_st;
+    CHECK(lstat("/dev/null", &dev_direct_st) == 0 && S_ISCHR(dev_direct_st.st_mode), "lstat(/dev/null)");
+    CHECK(fstatat(dev_dfd, "null", &dev_rel_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+          S_ISCHR(dev_rel_st.st_mode) && dev_rel_st.st_rdev == dev_direct_st.st_rdev,
+          "fstatat(/dev, \"null\", NOFOLLOW) bypassed /dev virtualization: mode=0%o", dev_rel_st.st_mode);
+    CHECK(fstatat(dev_dfd, "urandom", &dev_rel_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+          S_ISCHR(dev_rel_st.st_mode), "fstatat(/dev, \"urandom\", NOFOLLOW) failed");
+    close(dev_dfd);
 
     /* /dev/shm statfs TMPFS_MAGIC */
     struct statfs sfs;
@@ -192,6 +210,12 @@ static void test_l2s_hardlinks(void) {
     CHECK(sa.st_ino == sb.st_ino && sb.st_ino == sc.st_ino, "ino mismatch");
     CHECK(sa.st_nlink == 3 && sb.st_nlink == 3 && sc.st_nlink == 3,
           "expected st_nlink=3, got %lu", (unsigned long)sa.st_nlink);
+
+    /* POSIX same-inode rename(hl_b, hl_c) MUST be a no-op keeping both links and st_nlink=3 */
+    CHECK(rename("/tmp/hl_b", "/tmp/hl_c") == 0, "same-inode .l2s rename failed");
+    CHECK(lstat("/tmp/hl_b", &sb) == 0 && lstat("/tmp/hl_c", &sc) == 0 &&
+          sb.st_nlink == 3 && sc.st_nlink == 3,
+          "same-inode .l2s rename mutated links or nlink=%lu", (unsigned long)sc.st_nlink);
 
     /* Follow-mode stat via the slow resolver ("/./" defeats the clean-path fast path),
      * directly and through a symlink whose target is an emulated hardlink */
@@ -286,14 +310,25 @@ static void test_creds_and_vfork(void) {
     CHECK(getuid() == 0 && geteuid() == 0,
           "vfork child clobbered parent credentials! uid=%u", getuid());
 
-    /* fork() child permanent privilege drop */
+    /* fork() child permanent privilege drop (even after mmap(NULL, ...) + grandchild fork) */
     pid_t fpid = fork();
     CHECK(fpid >= 0, "fork");
     if (fpid == 0) {
+        void *mp = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mp == MAP_FAILED) _exit(10);
         if (setresuid(1000, 1000, 1000) != 0) _exit(1);
         if (getuid() != 1000 || geteuid() != 1000) _exit(2);
         errno = 0;
         if (setuid(0) != -1 || errno != EPERM) _exit(3);
+        pid_t gpid = fork();
+        if (gpid < 0) _exit(4);
+        if (gpid == 0)
+            _exit((getuid() == 1000 && geteuid() == 1000) ? 0 : 5);
+        int gst = 0;
+        if (waitpid(gpid, &gst, 0) != gpid || !WIFEXITED(gst) || WEXITSTATUS(gst) != 0)
+            _exit(6);
+        munmap(mp, 4096);
         _exit(0);
     }
     CHECK(waitpid(fpid, &vst, 0) == fpid && WIFEXITED(vst) && WEXITSTATUS(vst) == 0,
@@ -315,6 +350,38 @@ static void test_long_unix_socket(void) {
     mkdir(d1, 0755);
     mkdir(d2, 0755);
     unlink(spath);
+
+    /* Relative bind after chdir + >16 iterations to verify closed-FD slot reclamation */
+    for (int iter = 0; iter < 20; iter++) {
+        char rel_name[32], full_expect[128];
+        snprintf(rel_name, sizeof(rel_name), "r%02d.sock", iter);
+        snprintf(full_expect, sizeof(full_expect), "%s/%s", d2, rel_name);
+        unlink(full_expect);
+        CHECK(chdir(d2) == 0, "chdir(d2)");
+        int rs = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(rs >= 0, "rel socket");
+        struct sockaddr_un rsa = { .sun_family = AF_UNIX };
+        strncpy(rsa.sun_path, rel_name, sizeof(rsa.sun_path) - 1);
+        CHECK(bind(rs, (struct sockaddr *)&rsa, sizeof(rsa)) == 0, "rel long AF_UNIX bind");
+        CHECK(chdir("/") == 0, "chdir /");
+        CHECK(listen(rs, 1) == 0, "rel listen");
+        int rc = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un csa = { .sun_family = AF_UNIX };
+        int csa_n = snprintf(csa.sun_path, sizeof(csa.sun_path), "%s", full_expect);
+        CHECK(csa_n > 0 && (size_t)csa_n < sizeof(csa.sun_path), "full_expect too long");
+        CHECK(connect(rc, (struct sockaddr *)&csa, sizeof(csa)) == 0, "rel connect");
+        int ra = accept(rs, NULL, NULL);
+        CHECK(ra >= 0, "rel accept");
+        struct sockaddr_un got = {0};
+        socklen_t got_len = sizeof(got);
+        CHECK(getsockname(ra, (struct sockaddr *)&got, &got_len) == 0 &&
+              strcmp(got.sun_path, full_expect) == 0,
+              "rel getsockname iter=%d got=%s", iter, got.sun_path);
+        close(ra);
+        close(rc);
+        close(rs);
+        unlink(full_expect);
+    }
 
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
     CHECK(srv >= 0, "socket");
@@ -409,8 +476,9 @@ static void test_long_unix_socket(void) {
     close(nsrv);
     unlink(npath);
 
-    /* recvfrom with a source buffer detranslates the sender path; recv (NULL) is untrapped */
-    const char *dsrv = "/tmp/dg_srv.sock";
+    /* recvfrom with a source buffer detranslates the sender path; recv (NULL) is untrapped;
+     * sendmsg onto >108B host AF_UNIX datagram socket shares unified bounds check */
+    const char *dsrv = spath;
     const char *dcli = "/tmp/dg_cli.sock";
     unlink(dsrv);
     unlink(dcli);
@@ -430,8 +498,11 @@ static void test_long_unix_socket(void) {
     CHECK(recvfrom(ds, dbuf, sizeof(dbuf), 0, (struct sockaddr *)&from, &flen) == 1 &&
           dbuf[0] == 'x', "recvfrom(addr)");
     CHECK(strcmp(from.sun_path, dcli) == 0, "recvfrom leaked host path: %s", from.sun_path);
-    CHECK(sendto(dc, "y", 1, 0, (struct sockaddr *)&dsa, sizeof(dsa)) == 1, "dgram sendto y");
-    CHECK(recv(ds, dbuf, sizeof(dbuf), 0) == 1 && dbuf[0] == 'y', "recv(NULL addr)");
+    char mch = 'z';
+    struct iovec miov = { .iov_base = &mch, .iov_len = 1 };
+    struct msghdr mh = { .msg_name = &dsa, .msg_namelen = sizeof(dsa), .msg_iov = &miov, .msg_iovlen = 1 };
+    CHECK(sendmsg(dc, &mh, 0) == 1, "dgram sendmsg long AF_UNIX");
+    CHECK(recv(ds, dbuf, sizeof(dbuf), 0) == 1 && dbuf[0] == 'z', "recv(NULL addr)");
     close(dc);
     close(ds);
     unlink(dcli);

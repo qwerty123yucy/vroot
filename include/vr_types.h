@@ -122,6 +122,7 @@ typedef uint32_t socklen_t;
 #define S_ISDIR(m)  (((m) & S_IFMT) == S_IFDIR)
 #define S_ISCHR(m)  (((m) & S_IFMT) == S_IFCHR)
 #define S_ISBLK(m)  (((m) & S_IFMT) == S_IFBLK)
+#define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
 
 /* mmap / mprotect / memfd */
 #define PROT_NONE       0x0
@@ -129,12 +130,13 @@ typedef uint32_t socklen_t;
 #define PROT_WRITE      0x2
 #define PROT_EXEC       0x4
 
-#define MAP_SHARED      0x01
-#define MAP_PRIVATE     0x02
-#define MAP_FIXED       0x10
-#define MAP_ANONYMOUS   0x20
-#define MAP_NORESERVE   0x4000
-#define MAP_FAILED      ((void *)-1L)
+#define MAP_SHARED          0x01
+#define MAP_PRIVATE         0x02
+#define MAP_FIXED           0x10
+#define MAP_ANONYMOUS       0x20
+#define MAP_NORESERVE       0x4000
+#define MAP_FIXED_NOREPLACE 0x100000
+#define MAP_FAILED          ((void *)-1L)
 
 #define MADV_DONTFORK   10
 #define MS_ASYNC        1
